@@ -41,7 +41,7 @@ class Evidence:
         tables = {}
         for table in TABLES:
             uri = (path / f"{table}.sqlite").resolve().as_uri()
-            with closing(sqlite3.connect(f"{uri}?mode=ro")) as connection:
+            with closing(sqlite3.connect(f"{uri}?mode=ro", uri=True)) as connection:
                 connection.row_factory = sqlite3.Row
                 tables[table] = [dict(row) for row in connection.execute(f"SELECT * FROM {table}")]
         self.version = digest(tables)
@@ -108,7 +108,8 @@ def compute_metrics(snapshot_json, cutoff, parameters):
     windows = {row["window_days"] for row in secondary if row}
     count = sum(row["count"] for row in outcomes) if all(
         state == "confirmed" for state in outcome_states) and len(definitions) == 1 else None
-    can_pool_rate = all(state == "confirmed" for state in secondary_states) and len(windows) == 1
+    can_pool_rate = (all(state == "confirmed" and row["denominator"] is not None
+                         for row, state in zip(secondary, secondary_states)) and len(windows) == 1)
     numerator = sum(row["numerator"] for row in secondary) if can_pool_rate else None
     denominator = sum(row["denominator"] for row in secondary) if can_pool_rate else None
     rate = 100 * numerator / denominator if denominator else None

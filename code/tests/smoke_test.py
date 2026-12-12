@@ -10,17 +10,17 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 CODE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CODE_DIR))
 
-from agent import meets_limit
+from agent import Planner, meets_limit
 from evidence import Evidence
 from logging_config import UTCFormatter
 from main import FIELDS, load_local_env, run, select_requests
-from models import Model
+from models import Model, interpret
 from node_trace import NodeTrace
 
 
@@ -95,6 +95,122 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertIs(meets_limit(8, "confirmed", "<=", 10), True)
         self.assertIs(meets_limit(8, "confirmed", "<=", 6), False)
         self.assertIsNone(meets_limit(None, "pending", "<=", 10))
+
+    def test_one_live_mode_misroute_blocks_funding_at_95_percent_accuracy(self):
+        request = {
+            "case_id": "synthetic_routing", "campaign_id": "synthetic_campaign",
+            "question": "Require first-attempt accuracy of at least 94%. Require zero live-mode misroutes.",
+            "as_of": "2026-10-23", "budget_usd": "140", "objective": "cost_per_outcome",
+            "success_event": "completed_checkout", "secondary_metric": "first_attempt_accuracy",
+            "secondary_operator": ">=", "secondary_limit_pct": "94",
+        }
+        scope = {"scope_id": "synthetic_scope", "region": "Eastern", "audience": "Merchants",
+                 "channel": "feed", "eligible": 1, "max_spend_usd": 140}
+        ad_id = "synthetic_ad"
+        delivery_id = "synthetic_delivery"
+        delivery = {"delivery_id": delivery_id, "ad_id": ad_id,
+                    "scope_id": scope["scope_id"], "spend_usd": 100}
+        report_fields = {"reported_on": request["as_of"], "settles_on": None}
+        outcomes = {(delivery_id, request["success_event"]): [{
+            **report_fields, "report_id": "synthetic_outcomes", "event": request["success_event"],
+            "count": 20, "measurement_definition": "completed checkout",
+        }]}
+        model = Mock()
+        model.ask.return_value = None
+        planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "routing.jsonl"))
+        intent = interpret(model, request)
+        with patch.dict(self.store.ads, {ad_id: {"campaign_id": request["campaign_id"],
+                                                  "ad_source": "campaign"}}), patch.dict(self.store.outcomes, outcomes):
+            for misroutes in (0, 1):
+                with self.subTest(misroutes=misroutes):
+                    secondary = {
+                        (delivery_id, metric): [{
+                            **report_fields, "report_id": report_id, "metric": metric,
+                            "numerator": count, "denominator": 100, "window_days": 3,
+                        }]
+                        for metric, report_id, count in (
+                            ("first_attempt_accuracy", "synthetic_accuracy", 95),
+                            ("live_mode_misrouting_rate", "synthetic_audit", misroutes),
+                        )
+                    }
+                    with patch.dict(self.store.secondary, secondary):
+                        self.store.snapshots.cache_clear()
+                        row, _ = planner.analyze(request, intent, ([scope], [delivery]))
+                    decision, = row["decision_metrics_json"]
+                    self.assertEqual(decision["secondary"]["value"], 95)
+                    self.assertIs(decision["secondary"]["meets_limit"], True)
+                    audit, = decision["additional_metrics"]
+                    self.assertEqual(audit["value"], misroutes)
+                    self.assertIs(audit["meets_limit"], misroutes == 0)
+                    self.assertEqual(audit["source_text"], "Require zero live-mode misroutes.")
+                    self.assertEqual(row["unallocated_budget_usd"], 140 if misroutes else 0)
+                    if misroutes:
+                        self.assertEqual(row["allocations_json"], [])
+                    else:
+                        allocation, = row["allocations_json"]
+                        self.assertEqual(allocation["allocation_usd"], 140)
+
+    def test_model_extracts_quoted_constraints_from_question_and_brief(self):
+        question = "Only buy Facebook traffic. Keep the confirmed audit score at 95% or above."
+        brief = "Require at least 9 confirmed outcomes before funding."
+        model = Mock()
+        model.ask.return_value = {"constraints": [
+            {"kind": "allocation_restriction", "dimension": "channel", "mode": "allow",
+             "values": ["Facebook"], "source_text": "Only buy Facebook traffic."},
+            {"kind": "metric_limit", "metric": "audit_score", "unit": "percent", "operator": ">=",
+             "limit": 95, "source_text": "Keep the confirmed audit score at 95% or above."},
+            {"kind": "minimum_confirmed_outcomes", "limit": 9, "source_text": brief},
+            {"kind": "maximum_allocations", "limit": 0, "source_text": "Never allocate anything."},
+        ]}
+        constraints = interpret(model, {"question": question}, brief)["constraints"]
+        self.assertCountEqual([(rule["kind"], rule["source"]) for rule in constraints], [
+            ("minimum_confirmed_outcomes", "brief"), ("allocation_restriction", "question"),
+            ("metric_limit", "question"),
+        ])
+
+    def test_minimum_outcomes_blocks_the_cheapest_candidate_below_threshold(self):
+        request = next(row for row in csv_rows(self.dataset / "marketing_requests.csv")
+                       if row["case_id"] == "case_43")
+        model = Mock()
+        model.ask.return_value = None
+        planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "minimum.jsonl"))
+        key = ("delivery_820", request["success_event"])
+        original = self.store.outcomes[key]
+        latest = max(original, key=lambda row: row["reported_on"] if row["reported_on"] <= request["as_of"] else "")
+        for count in (8, 9):
+            with self.subTest(count=count):
+                # Lower the winning line's historical spend so it remains cheaper at both counts.
+                scopes, deliveries = self.store.case(request)
+                deliveries = [{**delivery, "spend_usd": 40} if delivery["delivery_id"] == key[0]
+                              else delivery for delivery in deliveries]
+                updated = [{**row, "count": count} if row is latest else row for row in original]
+                with patch.dict(self.store.outcomes, {key: updated}):
+                    self.store.snapshots.cache_clear()
+                    self.addCleanup(self.store.snapshots.cache_clear)
+                    row, _ = planner.analyze(request, interpret(model, request), (scopes, deliveries))
+                allocation, = row["allocations_json"]
+                self.assertEqual(allocation["ad_variant_id"], "ad_41" if count == 9 else "ad_42")
+                self.assertEqual(row["unallocated_budget_usd"], 0 if count == 9 else 80)
+
+    def test_scored_case_economics_and_routing(self):
+        _, rows, _ = self.execute("decision-correctness", "marketing_requests.csv",
+                                  ("case_36", "case_59", "case_429", "case_43", "case_470"))
+        target, chagee, stripe, samsung, negative = rows
+        for row, ad_id, amount in ((target, "ad_09", 125), (chagee, "ad_101", 135), (samsung, "ad_41", 160)):
+            allocation, = json.loads(row["allocations_json"])
+            self.assertEqual((allocation["ad_variant_id"], allocation["allocation_usd"]), (ad_id, amount))
+            self.assertEqual(float(row["unallocated_budget_usd"]), 0)
+        target_metrics = json.loads(target["decision_metrics_json"])
+        self.assertEqual({m["ad_variant_id"]: m["primary"]["value"] for m in target_metrics},
+                         {"ad_09": 4819.36, "ad_11": 4259.36})
+        chagee_forecasts = {m["ad_variant_id"]: m["forecast"] for m in json.loads(chagee["decision_metrics_json"])
+                            if m["scope"]["scope_id"] == "scope_340"}
+        self.assertEqual({ad: (f["projected_outcomes"], f["projected_net_value_usd"])
+                          for ad, f in chagee_forecasts.items()}, {"ad_101": (21, 46.65), "ad_102": (28, 26)})
+        self.assertEqual(json.loads(stripe["allocations_json"]), [])
+        self.assertEqual(float(stripe["unallocated_budget_usd"]), 140)
+        self.assertEqual(json.loads(negative["allocations_json"]), [])
+        self.assertEqual(float(negative["unallocated_budget_usd"]), 135)
 
     def test_http_429_retries_are_bounded_without_network(self):
         with patch.dict(os.environ, {

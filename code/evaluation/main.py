@@ -8,7 +8,8 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from evidence import Evidence
+from constraints import booking_economics
+from evidence import Evidence, latest
 
 
 def audit(request, row, trace, source):
@@ -18,6 +19,12 @@ def audit(request, row, trace, source):
     by_scope = {s["scope_id"]: s for s in scopes}
     budget = float(request["budget_usd"])
     allocations = row["allocations_json"]
+    constraints = trace.get("business_constraints", ())
+    reservation = any(rule["kind"] == "full_budget_reservation" for rule in constraints)
+    if reservation and (len(allocations) > 1 or any(a["allocation_usd"] != budget for a in allocations)):
+        failures.append("Reservation must use one full-budget placement.")
+    if any(len(allocations) > rule["limit"] for rule in constraints if rule["kind"] == "maximum_allocations"):
+        failures.append("Allocation count exceeds the request limit.")
     total = sum(a["allocation_usd"] for a in allocations)
     if not math.isclose(total + row["unallocated_budget_usd"], budget, abs_tol=0.005):
         failures.append("Rollout and balance do not reconcile with the request budget.")
@@ -77,19 +84,52 @@ def audit(request, row, trace, source):
         count = sum(r["count"] for r in primary)
         spend = sum(d["spend_usd"] for d in observed)
         objective = request["objective"]
+        projected = None
         if objective == "cost_per_outcome":
             expected = spend / count if count else None
         elif objective == "max_confirmed_outcomes":
             expected = count
         else:
-            expected = count * (float(request["outcome_value_usd"]) -
-                                float(request["incentive_cost_usd"] or 0)) - spend
+            price, contribution, incentive, _ = booking_economics(
+                request, constraints, ad_id, source.ad_constraints(scope_id, ad_id, request["as_of"]))
+            projected = math.floor(float(price) * count / spend) if price is not None and spend > 0 else None
+            expected = None if contribution is None else (
+                (projected if projected is not None else count) * float(contribution - incentive)
+                - (amount if price is not None else spend))
+            if price is not None and (projected is None or expected is None or expected <= 0):
+                failures.append(f"No positive reservation forecast for {ad_id}/{scope_id}.")
         metric = next((m for m in row["decision_metrics_json"] if
                        m["ad_variant_id"] == ad_id and m["scope"]["scope_id"] == scope_id), None)
         if not metric or expected is None or metric["primary"]["value"] is None or not math.isclose(
                 expected, metric["primary"]["value"], abs_tol=0.0001) or not math.isclose(
                     rate, metric["secondary"]["value"], abs_tol=0.0001):
             failures.append(f"Published metrics disagree with raw reports for {ad_id}/{scope_id}.")
+        if reservation and (not metric or metric.get("forecast", {}).get("projected_outcomes") != projected):
+            failures.append(f"Published reservation forecast disagrees with raw reports for {ad_id}/{scope_id}.")
+        for rule in constraints:
+            kind = rule["kind"]
+            if kind == "allocation_restriction":
+                actual = ad_id if rule["dimension"] == "ad_id" else scope.get(rule["dimension"])
+                matches = str(actual).casefold() in {value.casefold() for value in rule["values"]}
+                if actual is None or matches != (rule["mode"] == "allow"):
+                    failures.append(f"Allocation restriction failed for {ad_id}/{scope_id}.")
+            elif kind == "minimum_confirmed_outcomes" and count < rule["limit"]:
+                failures.append(f"Confirmed outcome minimum failed for {ad_id}/{scope_id}.")
+            elif kind == "metric_limit":
+                reports = [latest(source.secondary.get((delivery["delivery_id"], rule["metric"]), ()),
+                                  request["as_of"]) for delivery in observed]
+                settled = reports and all(report and report["numerator"] is not None
+                                          and report["denominator"] is not None for report in reports)
+                denominator = sum(report["denominator"] for report in reports) if settled else 0
+                if denominator <= 0 or len({report["window_days"] for report in reports}) != 1:
+                    failures.append(f"Missing settled {rule['metric']} for {ad_id}/{scope_id}.")
+                    continue
+                value = sum(report["numerator"] for report in reports)
+                if rule["unit"] == "percent":
+                    value = 100 * value / denominator
+                limit = rule["limit"]
+                if not {"<=": value <= limit, ">=": value >= limit, "=": value == limit}[rule["operator"]]:
+                    failures.append(f"Additional {rule['metric']} limit failed for {ad_id}/{scope_id}.")
     if not trace.get("brief"):
         failures.append("Campaign brief missing from retrieval trace.")
     for candidate in trace.get("candidate_checks", []):
