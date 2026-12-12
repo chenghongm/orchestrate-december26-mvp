@@ -11,6 +11,8 @@ from threading import BoundedSemaphore, Lock
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from constraints import canonical_constraint, rule_constraints
+
 LOGGER = logging.getLogger(__name__)
 
 SYSTEM = (
@@ -135,24 +137,48 @@ class Model:
 
 def interpret(model, request, brief=""):
     question = request["question"]
+    sources = (("question", question), ("brief", brief))
+    constraints = [{**item, "source": label} for label, text in sources for item in rule_constraints(text)]
     base = {
         "question": question,
         "interpretation_mode": "rules",
-        "test": bool(re.search(r"\b(?:test|experiment)\b", question, re.I)),
+        "test": bool(re.search(r"\b(?:test(?!-mode\b)|experiment)\b", question, re.I)),
         "creative": bool(re.search(r"creative|open(?:er|ing)|shot|frame|image|video|copy|headline|creative brief",
                                    question, re.I)),
+        "constraints": constraints,
     }
     proposal = model.ask(
-        "Classify these requirements. Return booleans test and creative, and a list "
-        "restrictions containing exact quotations for exclusions in this request. "
-        "Do not infer restrictions from the campaign name.\n" + question + "\nCampaign brief:\n" + brief)
+        "Return booleans test and creative and a constraints array. Extract explicit requirements only. "
+        "Every constraint needs kind and source_text, an exact supporting quotation from the question or brief. "
+        "Supported kinds and fields: metric_limit (metric: dataset metric key, unit: count or percent, "
+        "operator: <=, >= or =, limit); minimum_confirmed_outcomes (limit); maximum_allocations (limit); "
+        "allocation_restriction (dimension: ad_id, scope_id, region, country, audience or channel; "
+        "mode: allow or exclude; values: list); ad_contribution (ad_id and USD amount); "
+        "full_budget_reservation (only when the rollout options each cost the entire request budget "
+        "and the question specifies projecting whole outcomes to compare positive net value). "
+        "Use live_mode_misrouting_rate with unit count for a zero-live-mode-misroute audit. "
+        "Exclude test-only requirements, campaign background, and the request's existing secondary metric: "
+        + request.get("secondary_metric", "") + ".\nQuestion:\n" + question + "\nCampaign brief:\n" + brief)
     if proposal:
         base["interpretation_mode"] = "model"
         for key in ("test", "creative"):
             base[key] = base[key] or proposal.get(key) is True
-        quotes = proposal.get("restrictions")
-        if isinstance(quotes, list):
-            base["restriction_quotes"] = [q for q in quotes if isinstance(q, str) and q in question]
+        extracted = proposal.get("constraints")
+        if isinstance(extracted, list):
+            for raw in extracted:
+                item = canonical_constraint(raw)
+                if not item:
+                    continue
+                label = next((label for label, text in sources if item["source_text"].strip()
+                              and item["source_text"] in text), None)
+                if label and not any(
+                    current["kind"] == item["kind"] and current["source"] == label and
+                    (item["source_text"] in current["source_text"] or
+                     current["source_text"] in item["source_text"]) and
+                    all(current.get(key) == value for key, value in item.items() if key != "source_text")
+                    for current in constraints
+                ):
+                    constraints.append({**item, "source": label})
     return base
 
 

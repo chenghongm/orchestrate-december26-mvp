@@ -8,6 +8,7 @@ from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
 
+from constraints import booking_economics, net_value
 from evidence import latest
 from models import frame
 
@@ -18,7 +19,7 @@ OBSERVATIONS = json.loads(Path(__file__).with_name("observations.json").read_tex
 def meets_limit(value, status, operator, limit):
     if status != "confirmed" or value is None:
         return None
-    return {"<=": value <= limit, ">=": value >= limit}[operator]
+    return {"<=": value <= limit, ">=": value >= limit, "=": value == limit}[operator]
 
 
 def fmt(value):
@@ -49,12 +50,21 @@ class Planner:
         budget = float(request["budget_usd"])
         allocations, decisions, comparisons, creative = [], [], [], []
         citations = {}
+        constraints = [
+            {**rule, "source_id": request["case_id"] if rule["source"] == "question" else request["campaign_id"]}
+            for rule in intent.get("constraints", ())
+        ]
+        reservation = any(rule["kind"] == "full_budget_reservation" for rule in constraints)
+        maximum_allocations = min((rule["limit"] for rule in constraints
+                                   if rule["kind"] == "maximum_allocations"), default=math.inf)
+        if reservation:
+            maximum_allocations = min(maximum_allocations, 1)
 
         def cite(source, detail):
             citations.setdefault(source, detail)
 
-        def measure(ds):
-            m = self.store.metrics(ds, request)
+        def measure(ds, metric_request=request):
+            m = self.store.metrics(ds, metric_request)
             for d in ds:
                 cite(d["delivery_id"], f"Ad {d['ad_id']} in {d['scope_id']}; historical spend ${d['spend_usd']:g}.")
             for report in m["outcomes"]:
@@ -81,9 +91,21 @@ class Planner:
                 scope, ad = scope_by_id[scope_id], self.store.ads[ad_id]
                 cite(scope_id, f"{scope['region']}, {scope['audience']}, {scope['channel']}; "
                      f"eligible={scope['eligible']}; scope cap={scope['max_spend_usd']}.")
+                limits = self.store.ad_constraints(scope_id, ad_id, cutoff)
                 m = measure(ds)
+                forecast = None
+                if request["objective"] == "net_value":
+                    price, contribution, incentive, terms = booking_economics(request, constraints, ad_id, limits)
+                    value, projected = net_value(m["count"], m["spend"], contribution, incentive, price)
+                    if value is not None:
+                        m = {**m, "primary": value, "primary_status": "projected" if reservation else "confirmed"}
+                    if reservation:
+                        forecast = {"reservation_cost_usd": float(price), "projected_outcomes": projected,
+                                    "projected_net_value_usd": value}
                 passed = check(m)
                 ranking = self.rank(request, m)
+                if forecast is not None and ranking is not None:
+                    ranking = -m["primary"]
                 reasons = []
                 if ad["campaign_id"] != request["campaign_id"] or ad["ad_source"] != "campaign":
                     reasons.append("NON_CLIENT_AD")
@@ -100,16 +122,59 @@ class Planner:
                 row["secondary"] = {"name": request["secondary_metric"], "value": m["rate"], "unit": "percent",
                                     "status": m["secondary_status"], "operator": request["secondary_operator"],
                                     "limit": float(request["secondary_limit_pct"]), "meets_limit": passed}
+                if request["objective"] == "net_value":
+                    if terms:
+                        row["contribution_terms"] = {"unit_contribution_usd": float(contribution)
+                                                     if contribution is not None else None, "sources": terms}
+                    if forecast is not None:
+                        row["forecast"] = forecast
+                for rule in constraints:
+                    kind = rule["kind"]
+                    source = {key: rule[key] for key in ("source_id", "source_text")}
+                    if kind == "metric_limit":
+                        audit = measure(ds, {**request, "secondary_metric": rule["metric"]})
+                        is_count = rule["unit"] == "count"
+                        value = audit["numerator"] if is_count else audit["rate"]
+                        status = audit["secondary_status"]
+                        name = ("live_mode_misroutes" if is_count and rule["metric"] == "live_mode_misrouting_rate"
+                                else rule["metric"])
+                    elif kind == "minimum_confirmed_outcomes":
+                        value = m["count"]
+                        status = "confirmed" if value is not None else m["primary_status"]
+                        name, is_count = "confirmed_outcomes", True
+                    elif kind == "allocation_restriction":
+                        dimension = rule["dimension"]
+                        actual = ad_id if dimension == "ad_id" else scope.get(dimension)
+                        matches = str(actual).casefold() in {value.casefold() for value in rule["values"]}
+                        if actual is None or matches != (rule["mode"] == "allow"):
+                            reasons.append("ALLOCATION_RESTRICTION")
+                        continue
+                    else:
+                        continue
+                    operator, limit = rule.get("operator", ">="), rule["limit"]
+                    audit_passed = meets_limit(value, status, operator, limit)
+                    row.setdefault("additional_metrics", []).append({
+                        **source, "name": name, "value": value, "unit": "count" if is_count else "percent",
+                        "status": status, "operator": operator, "limit": limit, "meets_limit": audit_passed,
+                    })
+                    if audit_passed is not True:
+                        reasons.append(f"{name.upper()}_LIMIT_FAILED" if audit_passed is False else
+                                       f"{name.upper()}_UNVERIFIED")
                 decisions.append(row)
-                limits = self.store.ad_constraints(scope_id, ad_id, cutoff)
                 caps = [r["max_spend_usd"] for r in limits if r["max_spend_usd"] is not None]
                 capacities = [r["remaining_capacity"] for r in limits if r["remaining_capacity"] is not None]
                 if len({(r["max_spend_usd"], r["remaining_capacity"]) for r in limits}) > 1:
                     reasons.append("CAP_UNKNOWN")
-                if capacities and m["count"] and m["spend"]:
+                if reservation and capacities and (forecast is None or forecast["projected_outcomes"] is None
+                                                   or forecast["projected_outcomes"] > min(capacities)):
+                    reasons.append("RESERVATION_EXCEEDS_CAPACITY")
+                elif not reservation and capacities and m["count"] and m["spend"]:
                     caps.append(min(capacities) * m["spend"] / m["count"])
-                elif capacities and not caps:
+                elif not reservation and capacities and not caps:
                     reasons.append("CAPACITY_CONVERSION_UNAVAILABLE")
+                if reservation and any(cap is not None and cap < budget for cap in
+                                       [scope["max_spend_usd"], *caps]):
+                    reasons.append("FULL_RESERVATION_EXCEEDS_SPEND_CAP")
                 for limit in limits:
                     cite(limit["limit_id"], limit["reason"])
                 if any(r["remaining_capacity"] == 0 for r in limits) or 0 in caps:
@@ -171,13 +236,15 @@ class Planner:
             remaining = budget
             scope_used = defaultdict(float)
             for candidate in ranked:
+                if len(allocations) >= maximum_allocations:
+                    break
                 scope_id, ad_id = candidate["scope_id"], candidate["ad_id"]
                 scope_cap = scope_by_id[scope_id]["max_spend_usd"]
                 amount = math.floor((min(remaining,
                                          scope_cap - scope_used[scope_id] if scope_cap is not None else remaining,
                                          candidate["cap"] if candidate["cap"] is not None else remaining)
                                      + 1e-9) * 100) / 100
-                if amount <= 0:
+                if amount <= 0 or (reservation and amount != budget):
                     continue
                 allocation = {"ad_variant_id": ad_id, "scope": {"scope_id": scope_id},
                               "allocation_usd": amount}
@@ -224,6 +291,11 @@ class Planner:
                 node.update(status="SKIPPED", detail="no_test_request_or_funded_candidate")
 
         def assemble_case_output():
+            for rule in constraints:
+                source_id, quote = rule["source_id"], rule["source_text"]
+                detail = citations.get(source_id, "")
+                if quote not in detail:
+                    citations[source_id] = f"{detail} {quote}".strip()
             funded = ", ".join(f"{a['ad_variant_id']} in {scope_by_id[a['scope']['scope_id']]['region']} "
                                f"${a['allocation_usd']:g}" for a in allocations)
             blocks = "; ".join(f"{c['ad_id']} in {c['scope_id']}: {', '.join(c['reasons'])}"
@@ -234,6 +306,7 @@ class Planner:
                 rationale += " Excluded or deferred: " + blocks + "."
             trace = {"case_id": request["case_id"], "brief": self.store.briefs.get(request["campaign_id"]),
                      "intent": intent, "candidate_checks": candidates, "comparison_ids": sorted(comparison_ids),
+                     "business_constraints": constraints,
                      "creative_observation": observation, "test_feasibility_unresolved": test_pending,
                      "source_ids": list(citations)}
             return {"case_id": request["case_id"], "allocations_json": allocations,
