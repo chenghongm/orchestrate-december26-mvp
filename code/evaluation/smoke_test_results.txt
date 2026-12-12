@@ -1,0 +1,11 @@
+test_cutoff_and_metric_cache_keep_pending_distinct_from_zero (__main__.WorkflowSmokeTests.test_cutoff_and_metric_cache_keep_pending_distinct_from_zero) ... ok
+test_duplicate_interpretation_keeps_evidence_separate (__main__.WorkflowSmokeTests.test_duplicate_interpretation_keeps_evidence_separate) ... ok
+test_full_run_csv_and_review_coverage (__main__.WorkflowSmokeTests.test_full_run_csv_and_review_coverage) ... ok
+test_http_429_retries_are_bounded_without_network (__main__.WorkflowSmokeTests.test_http_429_retries_are_bounded_without_network) ... ok
+test_secondary_limit_change_is_evaluated_separately (__main__.WorkflowSmokeTests.test_secondary_limit_change_is_evaluated_separately) ... ok
+test_starbucks_sample_allocation_and_observation (__main__.WorkflowSmokeTests.test_starbucks_sample_allocation_and_observation) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.311s
+
+OK

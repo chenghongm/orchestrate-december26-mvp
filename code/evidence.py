@@ -1,0 +1,133 @@
+"""Read-only data access and cutoff-aware metric computation."""
+import hashlib
+import json
+import re
+import sqlite3
+from collections import defaultdict
+from contextlib import closing
+from functools import lru_cache
+from itertools import chain
+
+TABLES = ("case_scopes", "ads", "delivery_report", "outcome_reports",
+          "secondary_reports", "ab_tests", "ad_limits", "video_segment_metrics")
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def index(rows, *keys):
+    result = defaultdict(list)
+    for row in rows:
+        result[tuple(row[key] for key in keys)].append(row)
+    return result
+
+
+def report_state(report, field, cutoff):
+    if report and report[field] is not None:
+        return "confirmed"
+    if report and report["settles_on"] and report["settles_on"] > cutoff:
+        return "pending"
+    return "unavailable"
+
+
+def latest(rows, cutoff, date="reported_on"):
+    return max((row for row in rows if row[date] <= cutoff),
+               key=lambda row: row[date], default=None)
+
+
+class Evidence:
+    def __init__(self, path):
+        tables = {}
+        for table in TABLES:
+            uri = (path / f"{table}.sqlite").resolve().as_uri()
+            with closing(sqlite3.connect(f"{uri}?mode=ro")) as connection:
+                connection.row_factory = sqlite3.Row
+                tables[table] = [dict(row) for row in connection.execute(f"SELECT * FROM {table}")]
+        self.version = digest(tables)
+        self.scopes = index(tables["case_scopes"], "case_id")
+        self.ads = {ad["ad_id"]: ad for ad in tables["ads"]}
+        self.deliveries = index(tables["delivery_report"], "scope_id")
+        self.delivery = {row["delivery_id"]: row for row in tables["delivery_report"]}
+        self.outcomes = index(tables["outcome_reports"], "delivery_id", "event")
+        self.secondary = index(tables["secondary_reports"], "delivery_id", "metric")
+        self.limits = index(tables["ad_limits"], "scope_id", "ad_id")
+        self.segments = index(tables["video_segment_metrics"], "delivery_id")
+        self.arms = index(tables["ab_tests"], "comparison_id")
+        self.comparisons = index(tables["ab_tests"], "delivery_id")
+        self.briefs = {}
+        for path in (path / "campaign_briefs").glob("*.md"):
+            content = path.read_text()
+            match = re.search(r"`(campaign_\d+)`", content)
+            if match:
+                self.briefs[match.group(1)] = content
+
+    def case(self, request):
+        scopes = self.scopes.get((request["case_id"],), ())
+        deliveries = list(chain.from_iterable(self.deliveries.get((s["scope_id"],), ()) for s in scopes))
+        deliveries = [d for d in deliveries if d["delivery_date"] <= request["as_of"]]
+        return scopes, deliveries
+
+    @lru_cache(maxsize=16000)
+    def snapshots(self, delivery_id, cutoff, event, metric):
+        return (latest(self.outcomes.get((delivery_id, event), ()), cutoff),
+                latest(self.secondary.get((delivery_id, metric), ()), cutoff))
+
+    def metrics(self, deliveries, request):
+        parameters = tuple(request.get(key, "") for key in (
+            "objective", "success_event", "secondary_metric", "outcome_value_usd", "incentive_cost_usd"))
+        snapshots = []
+        for delivery in sorted(deliveries, key=lambda d: d["delivery_id"]):
+            outcome, secondary = self.snapshots(delivery["delivery_id"], request["as_of"],
+                                                request["success_event"], request["secondary_metric"])
+            snapshots.append((delivery["delivery_id"], delivery["spend_usd"], outcome, secondary))
+        # This instance is bound to an immutable dataset version. Serialized inputs
+        # retain every selected report, its window, and the delivery it belongs to.
+        return compute_metrics(json.dumps(snapshots, sort_keys=True), request["as_of"], parameters)
+
+    def ad_constraints(self, scope_id, ad_id, cutoff):
+        visible = [r for r in self.limits.get((scope_id, ad_id), ())
+                   if r["reported_on"] <= cutoff and r["effective_on"] <= cutoff]
+        if not visible:
+            return []
+        effective = max(r["effective_on"] for r in visible)
+        reported = max(r["reported_on"] for r in visible if r["effective_on"] == effective)
+        return [r for r in visible if (r["effective_on"], r["reported_on"]) == (effective, reported)]
+
+
+@lru_cache(maxsize=16000)
+def compute_metrics(snapshot_json, cutoff, parameters):
+    objective, _, _, unit_value, incentive = parameters
+    snapshots = json.loads(snapshot_json)
+    spend = sum(row[1] for row in snapshots)
+    outcomes = [row[2] for row in snapshots]
+    secondary = [row[3] for row in snapshots]
+    outcome_states = [report_state(row, "count", cutoff) for row in outcomes]
+    secondary_states = [report_state(row, "numerator", cutoff) for row in secondary]
+    definitions = {row["measurement_definition"] for row in outcomes if row}
+    windows = {row["window_days"] for row in secondary if row}
+    count = sum(row["count"] for row in outcomes) if all(
+        state == "confirmed" for state in outcome_states) and len(definitions) == 1 else None
+    can_pool_rate = all(state == "confirmed" for state in secondary_states) and len(windows) == 1
+    numerator = sum(row["numerator"] for row in secondary) if can_pool_rate else None
+    denominator = sum(row["denominator"] for row in secondary) if can_pool_rate else None
+    rate = 100 * numerator / denominator if denominator else None
+
+    primary = None
+    unit = "count" if objective == "max_confirmed_outcomes" else "USD"
+    if objective == "cost_per_outcome" and count:
+        primary = spend / count
+    elif objective == "max_confirmed_outcomes":
+        primary = count
+    elif objective == "net_value" and count is not None and unit_value:
+        primary = count * (float(unit_value) - float(incentive or 0)) - spend
+
+    return {
+        "primary": primary, "unit": unit,
+        "primary_status": "confirmed" if primary is not None else (
+            "pending" if "pending" in outcome_states else "unavailable"),
+        "rate": rate, "secondary_status": "confirmed" if rate is not None else (
+            "pending" if "pending" in secondary_states else "unavailable"),
+        "count": count, "spend": spend, "numerator": numerator, "denominator": denominator,
+        "outcomes": outcomes, "secondary": secondary,
+    }
