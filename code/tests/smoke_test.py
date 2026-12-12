@@ -1,9 +1,13 @@
 """Offline smoke tests. Runs the API against the kickoff data in a temporary directory."""
 import csv
+from importlib.util import find_spec
 import json
+import logging
 import os
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -14,7 +18,8 @@ sys.path.insert(0, str(CODE_DIR))
 
 from agent import meets_limit
 from evidence import Evidence
-from main import FIELDS, run
+from logging_config import UTCFormatter
+from main import FIELDS, load_local_env, run
 from models import Model
 
 
@@ -41,7 +46,11 @@ class WorkflowSmokeTests(unittest.TestCase):
             "ORCHESTRATE_TEXT_CONCURRENCY": "4",
             "ORCHESTRATE_VISION_CONCURRENCY": "2",
         }):
-            summary = run(self.dataset, self.dataset / request_file, output, directory, case_ids=case_ids)
+            with self.assertLogs("models", level="WARNING") as logs:
+                summary = run(self.dataset, self.dataset / request_file, output, directory, case_ids=case_ids)
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("OPENAI_API_KEY, ORCHESTRATE_MODEL", logs.output[0])
+        self.assertIn("Python fallback", logs.output[0])
         return summary, csv_rows(output), directory
 
     def test_starbucks_sample_allocation_and_observation(self):
@@ -93,10 +102,80 @@ class WorkflowSmokeTests(unittest.TestCase):
             model = Model()
         error = HTTPError("https://example.invalid", 429, "rate limit", {"Retry-After": "0"}, None)
         with patch("models.urlopen", side_effect=error) as transport, patch("models.time.sleep") as sleep:
-            self.assertIsNone(model.ask("Mocked retry check"))
+            with self.assertLogs("models", level="WARNING") as logs:
+                self.assertIsNone(model.ask("Mocked retry check"))
+        self.assertIn("reason=http_429 attempts=3", logs.output[-1])
+        self.assertNotIn("offline-test-placeholder", "\n".join(logs.output))
         self.assertEqual(transport.call_count, 3)
         self.assertEqual(sleep.call_count, 2)
         self.assertEqual(model.errors, [{"category": "http_429", "attempts": 3}])
+
+    def test_log_timestamp_is_utc(self):
+        formatter = UTCFormatter("%(asctime)s.%(msecs)03dZ %(levelname)s %(message)s",
+                                 datefmt="%Y-%m-%dT%H:%M:%S")
+        record = logging.LogRecord("models", logging.WARNING, "", 0, "API unavailable", (), None)
+        record.created = 0.125
+        record.msecs = 125
+        self.assertEqual(formatter.format(record), "1970-01-01T00:00:00.125Z WARNING API unavailable")
+
+    @unittest.skipUnless(find_spec("dotenv"), "optional python-dotenv dependency unavailable")
+    def test_local_dotenv_preserves_exported_values(self):
+        path = self.work / "developer.env"
+        path.write_text("OPENAI_API_KEY=local-placeholder\n"
+                        "ORCHESTRATE_MODEL=local-model\n"
+                        "OPENAI_BASE_URL=https://example.invalid/v1\n", encoding="utf-8")
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "", "ORCHESTRATE_MODEL": "exported-model"}, clear=True):
+            load_local_env(path)
+            self.assertEqual(os.environ["OPENAI_API_KEY"], "")
+            self.assertEqual(os.environ["ORCHESTRATE_MODEL"], "exported-model")
+            self.assertEqual(os.environ["OPENAI_BASE_URL"], "https://example.invalid/v1")
+        with patch.dict(os.environ, {}, clear=True):
+            load_local_env(path)
+            self.assertEqual(os.environ["OPENAI_API_KEY"], "local-placeholder")
+            self.assertEqual(os.environ["ORCHESTRATE_MODEL"], "local-model")
+
+    def test_cli_persists_and_emits_runtime_logs(self):
+        directory = self.work / "cli-logging"
+        result = subprocess.run(
+            [sys.executable, str(CODE_DIR / "main.py"), "--dataset", str(self.dataset),
+             "--case", "case_37", "--output", str(directory / "output.csv"),
+             "--evaluation-dir", str(directory)],
+            env={**os.environ, "OPENAI_API_KEY": "", "ORCHESTRATE_MODEL": ""},
+            capture_output=True, text=True, check=True,
+        )
+        output_lines = result.stdout.splitlines(keepends=True)
+        self.assertEqual(json.loads(output_lines[-1])["cases"], 1)
+        log_text = (directory / "model_api_run.log").read_text(encoding="utf-8")
+        self.assertEqual(result.stderr, "")
+        self.assertEqual("".join(output_lines[:-1]), log_text)
+        self.assertIn("INFO Cases processed: 1/1.", log_text)
+        self.assertIn("INFO Workflow started.", log_text)
+        self.assertIn("WARNING Model API unavailable:", log_text)
+        self.assertIn("INFO Workflow completed.", log_text)
+        for line in log_text.splitlines():
+            self.assertRegex(line, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z ")
+
+    def test_waiting_case_emits_heartbeat_before_completion(self):
+        from models import interpret
+        directory = self.work / "heartbeat"
+
+        def delayed_interpret(*args):
+            time.sleep(0.08)
+            return interpret(*args)
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "", "ORCHESTRATE_MODEL": "",
+                                     "ORCHESTRATE_TEXT_CONCURRENCY": "4", "ORCHESTRATE_VISION_CONCURRENCY": "2"}):
+            with patch("main.PROGRESS_INTERVAL_SECONDS", 0.01), patch("main.interpret", delayed_interpret):
+                with self.assertLogs("main", level="INFO") as logs, self.assertLogs("models", level="WARNING"):
+                    run(self.dataset, self.dataset / "marketing_requests.csv",
+                        directory / "output.csv", directory, case_ids=("case_37",))
+        self.assertTrue(any("cases=0/1" in line and "interpretations=0/1" in line for line in logs.output))
+        self.assertTrue(any("Cases processed: 1/1." in line for line in logs.output))
+
+    def test_zero_model_concurrency_fails_fast(self):
+        with patch.dict(os.environ, {"ORCHESTRATE_TEXT_CONCURRENCY": "0"}):
+            with self.assertRaisesRegex(ValueError, "ORCHESTRATE_TEXT_CONCURRENCY must be a positive integer"):
+                Model()
 
     def test_full_run_csv_and_review_coverage(self):
         summary, rows, directory = self.execute("scored", "marketing_requests.csv")

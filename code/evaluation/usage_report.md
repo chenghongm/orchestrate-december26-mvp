@@ -2,16 +2,18 @@
 
 Requests: 500
 
-Provider/model: None (local rules)
+Provider/model: OpenAI-compatible / gpt-6.2-sol
 
-Completed model calls: 0
+API availability: Configured
+
+Completed model calls: 631
 
 Recorded call failures: 0
 
-Input tokens: 0
+Input tokens: 190262
 
-Output tokens: 0
+Output tokens: 127622
 
-Total tokens: 0 (0.00 per request)
+Total tokens: 317884 (635.77 per request)
 
-Estimated cost: $0.000000 ($0.000000 per request)
+Estimated cost: Unavailable (set both model price environment variables).

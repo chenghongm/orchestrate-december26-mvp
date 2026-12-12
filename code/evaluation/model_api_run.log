@@ -1,0 +1,15 @@
+2026-12-12T20:07:54.414Z INFO Workflow started. Runtime log: code/evaluation/model_api_run.log
+2026-12-12T20:07:54.462Z INFO Processing 500 cases in 329 request groups with up to 8 active case workers.
+2026-12-12T20:07:58.840Z INFO Cases processed: 1/500.
+2026-12-12T20:13:59.046Z INFO Cases processed: 50/500.
+2026-12-12T20:14:13.749Z INFO Cases processed: 100/500.
+2026-12-12T20:14:28.846Z INFO Cases processed: 150/500.
+2026-12-12T20:14:45.171Z INFO Cases processed: 200/500.
+2026-12-12T20:14:57.098Z INFO Cases processed: 250/500.
+2026-12-12T20:15:15.892Z INFO Cases processed: 300/500.
+2026-12-12T20:15:34.735Z INFO Cases processed: 350/500.
+2026-12-12T20:15:50.402Z INFO Cases processed: 400/500.
+2026-12-12T20:16:01.991Z INFO Cases processed: 450/500.
+2026-12-12T20:16:21.118Z INFO Cases processed: 500/500.
+2026-12-12T20:16:21.187Z INFO Evaluating 500 case outputs.
+2026-12-12T20:16:21.236Z INFO Workflow completed. Cases: 500; model calls: 631.

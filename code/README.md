@@ -8,7 +8,8 @@ python3 code/main.py
 
 When running the extracted solution archive, use `python3 main.py --dataset /path/to/dataset --output output.csv --evaluation-dir evaluation`. The dataset is excluded from the archive.
 
-The API is `main.run(dataset, requests_path, output_path, evaluation_dir, workers=8, case_ids=())`. Arguments representing paths are `pathlib.Path` values. The CLI writes the output CSV and produces a scorecard, JSONL traces, and a usage report. To independently regenerate the scorecard from the written CSV and traces, run `python3 code/evaluation/main.py`.
+The API is `main.run(dataset, requests_path, output_path, evaluation_dir, workers=8, case_ids=())`. Arguments representing paths are `pathlib.Path` values. The CLI writes the output CSV and produces a scorecard, JSONL traces, and a usage report.
+It prints UTC-timestamped progress and warnings to stdout as they occur and mirrors them to `model_api_run.log` in the evaluation directory. For a successful run, the final stdout line is the JSON summary. The run log is replaced on each CLI invocation in that directory. While cases are pending, a UTC heartbeat every 15 seconds reports completed cases, interpreted request groups, and model HTTP activity. Case failures and API retries are logged when detected. To independently regenerate the scorecard from the written CSV and traces, run `python3 code/evaluation/main.py`.
 
 ## Model configuration
 
@@ -29,15 +30,15 @@ python3 code/main.py --case case_37 --case case_526 --output /tmp/orchestrate-du
 
 ## Offline smoke tests and local environment
 
-The repository supplies `.env.example`. Copy it to `.env` if a local file does not already exist, then set the values for your endpoint. Git ignores `.env`. The Python process reads environment variables from its process environment, so export the local configuration before running the model-backed workflow.
+For local development, copy `.env.example` to the Git-ignored `.env`, fill in local settings, and opt in to `python-dotenv`:
 
 ```sh
+python3 -m pip install -r code/requirements-dev.txt
 cp -n .env.example .env
-set -a
-. ./.env
-set +a
-python3 code/main.py
+python3 code/main.py --env-file .env
 ```
+
+Existing environment variables take precedence over values in the local file, including explicitly exported empty values. For delivery, CI, and deployment, supply configuration through exported environment variables or the runtime's secret injection and run without `--env-file`. That route uses the standard library and never loads a local file. The archive contains only the template and the optional development dependency manifest.
 
 Run the offline smoke test from the repository root. It explicitly disables live model calls for the workflow runs and mocks the HTTP 429 transport. The scored run inside the test writes to a temporary directory. All 500 rules-only verdicts are expected to be `REVIEW`.
 

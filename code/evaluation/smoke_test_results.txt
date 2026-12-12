@@ -1,11 +1,16 @@
+test_cli_persists_and_emits_runtime_logs (__main__.WorkflowSmokeTests.test_cli_persists_and_emits_runtime_logs) ... ok
 test_cutoff_and_metric_cache_keep_pending_distinct_from_zero (__main__.WorkflowSmokeTests.test_cutoff_and_metric_cache_keep_pending_distinct_from_zero) ... ok
 test_duplicate_interpretation_keeps_evidence_separate (__main__.WorkflowSmokeTests.test_duplicate_interpretation_keeps_evidence_separate) ... ok
 test_full_run_csv_and_review_coverage (__main__.WorkflowSmokeTests.test_full_run_csv_and_review_coverage) ... ok
 test_http_429_retries_are_bounded_without_network (__main__.WorkflowSmokeTests.test_http_429_retries_are_bounded_without_network) ... ok
+test_local_dotenv_preserves_exported_values (__main__.WorkflowSmokeTests.test_local_dotenv_preserves_exported_values) ... ok
+test_log_timestamp_is_utc (__main__.WorkflowSmokeTests.test_log_timestamp_is_utc) ... ok
 test_secondary_limit_change_is_evaluated_separately (__main__.WorkflowSmokeTests.test_secondary_limit_change_is_evaluated_separately) ... ok
 test_starbucks_sample_allocation_and_observation (__main__.WorkflowSmokeTests.test_starbucks_sample_allocation_and_observation) ... ok
+test_waiting_case_emits_heartbeat_before_completion (__main__.WorkflowSmokeTests.test_waiting_case_emits_heartbeat_before_completion) ... ok
+test_zero_model_concurrency_fails_fast (__main__.WorkflowSmokeTests.test_zero_model_concurrency_fails_fast) ... ok
 
 ----------------------------------------------------------------------
-Ran 6 tests in 0.311s
+Ran 11 tests in 0.584s
 
 OK
