@@ -22,6 +22,8 @@ The planner joins case scopes, deliveries, and selected report snapshots. Every 
 
 The evaluator reconstructs candidates from the request, brief, and cutoff-eligible evidence. It checks funded metrics, fulfillment capacity, whether any retained budget could have been used, and whether a feasible alternative dominates a funded placement. It assigns FAIL to verified violations, REVIEW to missing evidence or unresolved requirements, and PASS when the available evidence supports the decision. Creative sign-off, unfamiliar natural-language restrictions, and comparisons with uncertain measurement overlap may require review.
 
+The evaluator checks the relevance, arms, findings, and attribution of cutoff-eligible comparisons. A separate semantic extraction runs when a model is configured. The standalone evaluator defaults to offline operation. Pass --semantic and optionally --env-file .env to enable model extraction. Python merges equivalent rules and retains disagreements for review. The run directory includes extracted_constraints.jsonl, extraction_conflicts.jsonl, and evaluation_stats.json alongside the existing case verdict table. The conflict-only review count compares the verdict to a Python-only replay using the regex fallback plus undisputed rules.
+
 ## Quick case runs
 
 Choose one mode from the repository root. Add `--env-file .env` to use the local model settings.

@@ -192,7 +192,8 @@ def run_workflow(dataset, requests_path, output_path, evaluation_dir, workers, c
         write_case_outputs(rows, traces, ids, output_path, evaluation_dir)
     LOGGER.info("Evaluating %d case outputs.", len(rows))
     with nodes.node(report) as node:
-        verdicts = report(evaluation_dir / "evaluation.md", requests, rows, traces, dataset, nodes=nodes)
+        verdicts = report(evaluation_dir / "evaluation.md", requests, rows, traces, dataset,
+                          nodes=nodes, model=model if model.configured else None)
         node["detail"] = ",".join(f"{status}:{total}" for status, total in sorted(verdicts.items()))
     with nodes.node(usage_report):
         usage_report(evaluation_dir / "usage_report.md", model, len(rows))
