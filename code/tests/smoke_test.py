@@ -19,8 +19,9 @@ sys.path.insert(0, str(CODE_DIR))
 from agent import meets_limit
 from evidence import Evidence
 from logging_config import UTCFormatter
-from main import FIELDS, load_local_env, run
+from main import FIELDS, load_local_env, run, select_requests
 from models import Model
+from node_trace import NodeTrace
 
 
 def csv_rows(path):
@@ -134,6 +135,59 @@ class WorkflowSmokeTests(unittest.TestCase):
             self.assertEqual(os.environ["OPENAI_API_KEY"], "local-placeholder")
             self.assertEqual(os.environ["ORCHESTRATE_MODEL"], "local-model")
 
+    def test_node_trace_persists_failure_and_elapsed_time(self):
+        path = self.work / "failure" / "node_trace.jsonl"
+        tracer = NodeTrace(path)
+        def load_test_evidence():
+            raise ValueError("test failure")
+
+        with self.assertLogs("node_trace", level="INFO") as logs:
+            with self.assertRaisesRegex(ValueError, "test failure"):
+                with tracer.node(load_test_evidence, "case_test"):
+                    load_test_evidence()
+        start, end = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual(start["node_id"], end["node_id"])
+        self.assertEqual(start["status"], "RUNNING")
+        self.assertEqual(end["status"], "FAILED")
+        self.assertEqual(end["node"], load_test_evidence.__name__)
+        self.assertTrue(end["function"].endswith(load_test_evidence.__qualname__))
+        self.assertEqual(end["started_at_utc"], start["timestamp_utc"])
+        self.assertTrue(end["ended_at_utc"].endswith("Z"))
+        self.assertGreaterEqual(end["duration_ms"], 0)
+        self.assertIn("status=FAILED", logs.output[-1])
+
+    def test_node_summary_ranks_by_total_and_counts_statuses(self):
+        path = self.work / "summary" / "node_trace.jsonl"
+        tracer = NodeTrace(path)
+
+        def frequent():
+            pass
+
+        def rare():
+            pass
+
+        with patch("node_trace.perf_counter", side_effect=[0, 4, 5, 8, 9, 14, 15, 15]):
+            with self.assertLogs("node_trace", level="INFO") as logs:
+                with tracer.node(frequent):
+                    frequent()
+                with self.assertRaises(ValueError):
+                    with tracer.node(frequent):
+                        raise ValueError("test")
+                with tracer.node(rare):
+                    rare()
+                with tracer.node(frequent) as status:
+                    status["status"] = "SKIPPED"
+                tracer.write_summary()
+        first, second = csv_rows(path.with_name("node_summary.csv"))
+        self.assertTrue(first["function"].endswith(".frequent"))
+        self.assertTrue(second["function"].endswith(".rare"))
+        self.assertEqual(first["calls"], "3")
+        self.assertEqual(first["total_ms"], "7000.000")
+        self.assertEqual(first["avg_ms"], "2333.333")
+        self.assertEqual(first["max_ms"], "4000.000")
+        self.assertEqual([first["succeeded"], first["failed"], first["other"]], ["1", "1", "1"])
+        self.assertIn("NODE SUMMARY rank=1", "\n".join(logs.output))
+
     def test_cli_persists_and_emits_runtime_logs(self):
         directory = self.work / "cli-logging"
         result = subprocess.run(
@@ -141,7 +195,7 @@ class WorkflowSmokeTests(unittest.TestCase):
              "--case", "case_37", "--output", str(directory / "output.csv"),
              "--evaluation-dir", str(directory)],
             env={**os.environ, "OPENAI_API_KEY": "", "ORCHESTRATE_MODEL": ""},
-            capture_output=True, text=True, check=True,
+            cwd=self.work, capture_output=True, text=True, check=True,
         )
         output_lines = result.stdout.splitlines(keepends=True)
         self.assertEqual(json.loads(output_lines[-1])["cases"], 1)
@@ -149,9 +203,32 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertEqual(result.stderr, "")
         self.assertEqual("".join(output_lines[:-1]), log_text)
         self.assertIn("INFO Cases processed: 1/1.", log_text)
+        self.assertIn("NODE START node=allocate_budget status=RUNNING scope=case_37", result.stdout)
+        self.assertIn("NODE END node=allocate_budget status=SUCCEEDED scope=case_37", result.stdout)
+        events = [json.loads(line) for line in (directory / "node_trace.jsonl").read_text().splitlines()]
+        starts = {item["node_id"]: item for item in events if item["phase"] == "START"}
+        ends = {item["node_id"]: item for item in events if item["phase"] == "END"}
+        self.assertEqual(starts.keys(), ends.keys())
+        for node_id, end in ends.items():
+            self.assertEqual(end["started_at_utc"], starts[node_id]["timestamp_utc"])
+            self.assertTrue(end["ended_at_utc"].endswith("Z"))
+            self.assertGreaterEqual(end["duration_ms"], 0)
+        self.assertTrue(any(item["node"] == "interpret_group" and item["status"] == "FALLBACK"
+                            for item in ends.values()))
         self.assertIn("INFO Workflow started.", log_text)
         self.assertIn("WARNING Model API unavailable:", log_text)
         self.assertIn("INFO Workflow completed.", log_text)
+        summary = csv_rows(directory / "node_summary.csv")
+        self.assertIn("NODE SUMMARY rank=1", result.stdout)
+        self.assertTrue(any(item["function"] == "evaluation.main.audit" and item["other"] == "1"
+                            for item in summary))
+        self.assertIn("execution success rate=100.0%", log_text)
+        self.assertIn("pass=0; review=1; fail=0; pass rate=0.0%", log_text)
+        self.assertIn("response rate=N/A", log_text)
+        error_log = (directory / "model_api_error.log").read_text(encoding="utf-8")
+        self.assertIn("WARNING Model API unavailable:", error_log)
+        self.assertIn("Test type: explicit IDs", error_log)
+        self.assertNotIn("Cases processed:", error_log)
         for line in log_text.splitlines():
             self.assertRegex(line, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z ")
 
@@ -176,6 +253,52 @@ class WorkflowSmokeTests(unittest.TestCase):
         with patch.dict(os.environ, {"ORCHESTRATE_TEXT_CONCURRENCY": "0"}):
             with self.assertRaisesRegex(ValueError, "ORCHESTRATE_TEXT_CONCURRENCY must be a positive integer"):
                 Model()
+
+    def test_request_selection_modes(self):
+        path = self.dataset / "marketing_requests.csv"
+        expected_rows = csv_rows(path)
+        self.assertEqual(select_requests(path, sample_size=20, selection="sequential"), expected_rows[:20])
+        sample = select_requests(path, sample_size=10, seed=42)
+        self.assertEqual(sample, select_requests(path, sample_size=10, seed=42))
+        self.assertEqual(len({row["case_id"] for row in sample}), 10)
+        self.assertNotEqual(sample, expected_rows[:10])
+        explicit = select_requests(path, case_ids=("case_526", "case_37"))
+        self.assertEqual([row["case_id"] for row in explicit], ["case_526", "case_37"])
+        with self.assertRaisesRegex(ValueError, "Unknown case IDs"):
+            select_requests(path, case_ids=("case_missing",))
+        with self.assertRaisesRegex(ValueError, "Sample size"):
+            select_requests(path, sample_size=501)
+
+    def test_cli_sample_does_not_replace_full_run_artifacts(self):
+        with tempfile.TemporaryDirectory(dir=self.work) as cwd:
+            result = subprocess.run(
+                [sys.executable, str(CODE_DIR / "main.py"), "--dataset", str(self.dataset.resolve()),
+                 "--sample-size", "10", "--selection", "random", "--seed", "42"],
+                cwd=cwd, env={**os.environ, "OPENAI_API_KEY": "", "ORCHESTRATE_MODEL": ""},
+                capture_output=True, text=True, check=True,
+            )
+            root = Path(cwd)
+            self.assertFalse((root / "output.csv").exists())
+            self.assertFalse((root / "code" / "evaluation").exists())
+            output, = (root / "runs").glob("sample-*/output.csv")
+            self.assertRegex(output.parent.name, r"^sample-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}\.\d{6}Z$")
+            index = json.loads((root / "runs" / "latest-run.json").read_text())
+            self.assertEqual(index["test_type"], "random")
+            self.assertEqual(Path(index["output_csv"]), output.resolve())
+            self.assertEqual(Path(index["runtime_log"]), output.with_name("model_api_run.log").resolve())
+            self.assertEqual(Path(index["error_log"]), output.with_name("model_api_error.log").resolve())
+            self.assertIn("Selected 10 cases (random)", result.stdout)
+            runtime_log = output.with_name("model_api_run.log").read_text()
+            error_log = output.with_name("model_api_error.log").read_text()
+            for text in (runtime_log, error_log):
+                self.assertIn("Test type: random", text)
+                self.assertIn("cases completed=10/10", text)
+                self.assertIn("execution success rate=100.0%", text)
+                self.assertIn("pass=0; review=10; fail=0; pass rate=0.0%", text)
+                self.assertIn("request attempts=0; successful responses=0; response rate=N/A", text)
+            expected = select_requests(self.dataset / "marketing_requests.csv", sample_size=10, seed=42)
+            self.assertEqual([row["case_id"] for row in csv_rows(output)],
+                             [row["case_id"] for row in expected])
 
     def test_full_run_csv_and_review_coverage(self):
         summary, rows, directory = self.execute("scored", "marketing_requests.csv")

@@ -114,12 +114,18 @@ def audit(request, row, trace, source):
             review_message + f" Checked sources include {citations}.")
 
 
-def report(path, requests, rows, traces, dataset):
+def report(path, requests, rows, traces, dataset, nodes=None):
     independent = Evidence(dataset)
     lines = ["# Case evaluation", "", "| Case | Verdict | Reason |", "|---|---|---|"]
     totals = {}
     for request, row, trace in zip(requests, rows, traces, strict=True):
-        verdict, note = audit(request, row, trace, independent)
+        if nodes is None:
+            verdict, note = audit(request, row, trace, independent)
+        else:
+            with nodes.node(audit, request["case_id"]) as node:
+                verdict, note = audit(request, row, trace, independent)
+                node["status"] = {"PASS": "SUCCEEDED", "REVIEW": "REVIEW", "FAIL": "FAILED"}[verdict]
+                node["detail"] = f"verdict:{verdict}"
         totals[verdict] = totals.get(verdict, 0) + 1
         lines.append(f"| {request['case_id']} | {verdict} | {note.replace('|', '/')} |")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")

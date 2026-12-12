@@ -16,3 +16,5 @@ __pycache__/
 /agent-trace/
 /submission-stage/
 /code/evaluation/scored_traces.jsonl
+
+/runs/

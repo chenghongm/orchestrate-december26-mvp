@@ -36,10 +36,11 @@ def location_excluded(region, question):
 
 
 class Planner:
-    def __init__(self, evidence, dataset, model):
+    def __init__(self, evidence, dataset, model, nodes):
         self.store = evidence
         self.dataset = dataset
         self.model = model
+        self.nodes = nodes
 
     def analyze(self, request, intent, retrieved=None):
         scopes, deliveries = retrieved if retrieved is not None else self.store.case(request)
@@ -70,139 +71,179 @@ class Planner:
                                float(request["secondary_limit_pct"]))
 
         cite(request["case_id"], f"Budget ${budget:g}, cutoff {cutoff}, objective {request['objective']}.")
-        grouped = defaultdict(list)
-        for delivery in deliveries:
-            grouped[delivery["scope_id"], delivery["ad_id"]].append(delivery)
+        def screen_candidates():
+            grouped = defaultdict(list)
+            for delivery in deliveries:
+                grouped[delivery["scope_id"], delivery["ad_id"]].append(delivery)
 
-        candidates = []
-        for (scope_id, ad_id), ds in grouped.items():
-            scope, ad = scope_by_id[scope_id], self.store.ads[ad_id]
-            cite(scope_id, f"{scope['region']}, {scope['audience']}, {scope['channel']}; "
-                 f"eligible={scope['eligible']}; scope cap={scope['max_spend_usd']}.")
-            m = measure(ds)
-            passed = check(m)
-            ranking = self.rank(request, m)
-            reasons = []
-            if ad["campaign_id"] != request["campaign_id"] or ad["ad_source"] != "campaign":
-                reasons.append("NON_CLIENT_AD")
-            if not scope["eligible"] or location_excluded(scope["region"], request["question"]):
-                reasons.append("SCOPE_INELIGIBLE")
-            if passed is not True:
-                reasons.append("SECONDARY_LIMIT_FAILED" if passed is False else
-                               "SECONDARY_" + m["secondary_status"].upper())
-            if ranking is None:
-                reasons.append("PRIMARY_UNAVAILABLE_OR_NONPOSITIVE")
-            row = {"ad_variant_id": ad_id, "scope": {"scope_id": scope_id}}
-            row["primary"] = {"name": request["objective"], "value": m["primary"],
-                              "unit": m["unit"], "status": m["primary_status"]}
-            row["secondary"] = {"name": request["secondary_metric"], "value": m["rate"], "unit": "percent",
-                                "status": m["secondary_status"], "operator": request["secondary_operator"],
-                                "limit": float(request["secondary_limit_pct"]), "meets_limit": passed}
-            decisions.append(row)
-            limits = self.store.ad_constraints(scope_id, ad_id, cutoff)
-            caps = [r["max_spend_usd"] for r in limits if r["max_spend_usd"] is not None]
-            capacities = [r["remaining_capacity"] for r in limits if r["remaining_capacity"] is not None]
-            if len({(r["max_spend_usd"], r["remaining_capacity"]) for r in limits}) > 1:
-                reasons.append("CAP_UNKNOWN")
-            if capacities and m["count"] and m["spend"]:
-                caps.append(min(capacities) * m["spend"] / m["count"])
-            elif capacities and not caps:
-                reasons.append("CAPACITY_CONVERSION_UNAVAILABLE")
-            for limit in limits:
-                cite(limit["limit_id"], limit["reason"])
-            if any(r["remaining_capacity"] == 0 for r in limits) or 0 in caps:
-                reasons.append("ZERO_CAPACITY_OR_CAP")
-            candidate = {"scope_id": scope_id, "ad_id": ad_id, "ranking": ranking,
-                         "cap": min(caps, default=None), "reasons": reasons, "metrics": m,
-                         "cap_state": "unknown_cap" if "CAP_UNKNOWN" in reasons else (
-                             "known_cap" if caps else "no_additional_cap"),
-                         "scope_cap_state": "known_cap" if scope["max_spend_usd"] is not None
-                         else "no_additional_cap",
-                         "capacity": min(capacities, default=None),
-                         "capacity_conversion": m["spend"] / m["count"] if capacities and m["count"] else None,
-                         "constraint_ids": [r["limit_id"] for r in limits], "deliveries": ds}
-            candidates.append(candidate)
-
-        comparison_ids = {r["comparison_id"] for d in deliveries
-                          for r in self.store.comparisons.get((d["delivery_id"],), ())
-                          if r["reported_on"] <= cutoff}
-        for comparison_id in sorted(comparison_ids):
-            by_arm = defaultdict(list)
-            rows = self.store.arms[comparison_id,]
-            if any(r["reported_on"] > cutoff or r["delivery_id"] not in self.store.delivery
-                   or self.store.delivery[r["delivery_id"]]["delivery_date"] > cutoff for r in rows):
-                continue
-            for arm in rows:
-                by_arm[arm["arm_id"]].append(self.store.delivery[arm["delivery_id"]])
-            if len(by_arm) < 2:
-                continue
-            findings = []
-            for arm_id, ds in sorted(by_arm.items()):
+            candidates = []
+            for (scope_id, ad_id), ds in grouped.items():
+                scope, ad = scope_by_id[scope_id], self.store.ads[ad_id]
+                cite(scope_id, f"{scope['region']}, {scope['audience']}, {scope['channel']}; "
+                     f"eligible={scope['eligible']}; scope cap={scope['max_spend_usd']}.")
                 m = measure(ds)
-                finding = self.arm_finding(arm_id, ds, m, check(m))
-                if len(ds) > 1:
-                    finding += " Components: " + " ".join(
-                        self.arm_finding(d["delivery_id"], [d], one, check(one))
-                        for d in ds for one in [measure([d])])
-                findings.append(finding)
-            cite(comparison_id, "Completed arm assignment and recorded comparison design.")
-            comparisons.append({"status": "analyzed", "comparison_id": comparison_id,
-                                "arms": sorted(by_arm),
-                                "varied": list(dict.fromkeys(r["changed_element"] for r in rows)),
-                                "held_fixed": list(dict.fromkeys(r["held_fixed"] for r in rows)),
-                                "finding": " ".join(findings)})
+                passed = check(m)
+                ranking = self.rank(request, m)
+                reasons = []
+                if ad["campaign_id"] != request["campaign_id"] or ad["ad_source"] != "campaign":
+                    reasons.append("NON_CLIENT_AD")
+                if not scope["eligible"] or location_excluded(scope["region"], request["question"]):
+                    reasons.append("SCOPE_INELIGIBLE")
+                if passed is not True:
+                    reasons.append("SECONDARY_LIMIT_FAILED" if passed is False else
+                                   "SECONDARY_" + m["secondary_status"].upper())
+                if ranking is None:
+                    reasons.append("PRIMARY_UNAVAILABLE_OR_NONPOSITIVE")
+                row = {"ad_variant_id": ad_id, "scope": {"scope_id": scope_id}}
+                row["primary"] = {"name": request["objective"], "value": m["primary"],
+                                  "unit": m["unit"], "status": m["primary_status"]}
+                row["secondary"] = {"name": request["secondary_metric"], "value": m["rate"], "unit": "percent",
+                                    "status": m["secondary_status"], "operator": request["secondary_operator"],
+                                    "limit": float(request["secondary_limit_pct"]), "meets_limit": passed}
+                decisions.append(row)
+                limits = self.store.ad_constraints(scope_id, ad_id, cutoff)
+                caps = [r["max_spend_usd"] for r in limits if r["max_spend_usd"] is not None]
+                capacities = [r["remaining_capacity"] for r in limits if r["remaining_capacity"] is not None]
+                if len({(r["max_spend_usd"], r["remaining_capacity"]) for r in limits}) > 1:
+                    reasons.append("CAP_UNKNOWN")
+                if capacities and m["count"] and m["spend"]:
+                    caps.append(min(capacities) * m["spend"] / m["count"])
+                elif capacities and not caps:
+                    reasons.append("CAPACITY_CONVERSION_UNAVAILABLE")
+                for limit in limits:
+                    cite(limit["limit_id"], limit["reason"])
+                if any(r["remaining_capacity"] == 0 for r in limits) or 0 in caps:
+                    reasons.append("ZERO_CAPACITY_OR_CAP")
+                candidate = {"scope_id": scope_id, "ad_id": ad_id, "ranking": ranking,
+                             "cap": min(caps, default=None), "reasons": reasons, "metrics": m,
+                             "cap_state": "unknown_cap" if "CAP_UNKNOWN" in reasons else (
+                                 "known_cap" if caps else "no_additional_cap"),
+                             "scope_cap_state": "known_cap" if scope["max_spend_usd"] is not None
+                             else "no_additional_cap",
+                             "capacity": min(capacities, default=None),
+                             "capacity_conversion": m["spend"] / m["count"] if capacities and m["count"] else None,
+                             "constraint_ids": [r["limit_id"] for r in limits], "deliveries": ds}
+                candidates.append(candidate)
+            return candidates
 
-        ranked = sorted((c for c in candidates if not c["reasons"]),
-                        key=lambda c: (c["ranking"], c["scope_id"], c["ad_id"]))
-        remaining = budget
-        scope_used = defaultdict(float)
-        for candidate in ranked:
-            scope_id, ad_id = candidate["scope_id"], candidate["ad_id"]
-            scope_cap = scope_by_id[scope_id]["max_spend_usd"]
-            amount = math.floor((min(remaining,
-                                     scope_cap - scope_used[scope_id] if scope_cap is not None else remaining,
-                                     candidate["cap"] if candidate["cap"] is not None else remaining)
-                                 + 1e-9) * 100) / 100
-            if amount <= 0:
-                continue
-            allocation = {"ad_variant_id": ad_id, "scope": {"scope_id": scope_id},
-                          "allocation_usd": amount}
-            allocations.append(allocation)
-            remaining = round(remaining - amount, 2)
-            scope_used[scope_id] += amount
+        with self.nodes.node(screen_candidates, request["case_id"]):
+            candidates = screen_candidates()
+
+        def analyze_comparisons():
+            comparison_ids = {r["comparison_id"] for d in deliveries
+                              for r in self.store.comparisons.get((d["delivery_id"],), ())
+                              if r["reported_on"] <= cutoff}
+            for comparison_id in sorted(comparison_ids):
+                by_arm = defaultdict(list)
+                rows = self.store.arms[comparison_id,]
+                if any(r["reported_on"] > cutoff or r["delivery_id"] not in self.store.delivery
+                       or self.store.delivery[r["delivery_id"]]["delivery_date"] > cutoff for r in rows):
+                    continue
+                for arm in rows:
+                    by_arm[arm["arm_id"]].append(self.store.delivery[arm["delivery_id"]])
+                if len(by_arm) < 2:
+                    continue
+                findings = []
+                for arm_id, ds in sorted(by_arm.items()):
+                    m = measure(ds)
+                    finding = self.arm_finding(arm_id, ds, m, check(m))
+                    if len(ds) > 1:
+                        finding += " Components: " + " ".join(
+                            self.arm_finding(d["delivery_id"], [d], one, check(one))
+                            for d in ds for one in [measure([d])])
+                    findings.append(finding)
+                cite(comparison_id, "Completed arm assignment and recorded comparison design.")
+                comparisons.append({"status": "analyzed", "comparison_id": comparison_id,
+                                    "arms": sorted(by_arm),
+                                    "varied": list(dict.fromkeys(r["changed_element"] for r in rows)),
+                                    "held_fixed": list(dict.fromkeys(r["held_fixed"] for r in rows)),
+                                    "finding": " ".join(findings)})
+            return comparison_ids
+
+        with self.nodes.node(analyze_comparisons, request["case_id"]) as node:
+            comparison_ids = analyze_comparisons()
+            if not comparisons:
+                node.update(status="SKIPPED", detail="no_complete_visible_comparison")
+
+        def allocate_budget():
+            ranked = sorted((c for c in candidates if not c["reasons"]),
+                            key=lambda c: (c["ranking"], c["scope_id"], c["ad_id"]))
+            remaining = budget
+            scope_used = defaultdict(float)
+            for candidate in ranked:
+                scope_id, ad_id = candidate["scope_id"], candidate["ad_id"]
+                scope_cap = scope_by_id[scope_id]["max_spend_usd"]
+                amount = math.floor((min(remaining,
+                                         scope_cap - scope_used[scope_id] if scope_cap is not None else remaining,
+                                         candidate["cap"] if candidate["cap"] is not None else remaining)
+                                     + 1e-9) * 100) / 100
+                if amount <= 0:
+                    continue
+                allocation = {"ad_variant_id": ad_id, "scope": {"scope_id": scope_id},
+                              "allocation_usd": amount}
+                allocations.append(allocation)
+                remaining = round(remaining - amount, 2)
+                scope_used[scope_id] += amount
+            return remaining
+
+        with self.nodes.node(allocate_budget, request["case_id"]) as node:
+            remaining = allocate_budget()
+            node["detail"] = f"allocations:{len(allocations)}"
 
         question = request["question"]
         observation = None
-        if intent["creative"] and allocations:
-            observation = self.inspect(allocations[0], deliveries, request)
-            if observation:
-                cite(observation["source_id"], observation["detail"])
-            creative = self.creative(allocations[0], observation, question)
-            if creative and not observation:
-                ad_id = allocations[0]["ad_variant_id"]
-                cite(ad_id, "Ad catalog copy: " + self.store.ads[ad_id]["ad_copy"])
+        with self.nodes.node(self.inspect, request["case_id"]) as node:
+            if intent["creative"] and allocations:
+                observation = self.inspect(allocations[0], deliveries, request)
+                if observation:
+                    cite(observation["source_id"], observation["detail"])
+                elif self.store.ads[allocations[0]["ad_variant_id"]]["media_path"]:
+                    node.update(status="UNVERIFIED", detail="no_verified_media_observation")
+                else:
+                    node.update(status="SKIPPED", detail="text_only_asset")
+            else:
+                node.update(status="SKIPPED", detail="no_creative_request_or_funded_candidate")
+        with self.nodes.node(self.creative, request["case_id"]) as node:
+            if intent["creative"] and allocations:
+                creative = self.creative(allocations[0], observation, question)
+                if creative and not observation:
+                    ad_id = allocations[0]["ad_variant_id"]
+                    cite(ad_id, "Ad catalog copy: " + self.store.ads[ad_id]["ad_copy"])
+                if not creative:
+                    node.update(status="UNVERIFIED", detail="no_supported_creative_recommendation")
+            else:
+                node.update(status="SKIPPED", detail="no_creative_request_or_funded_candidate")
         test_pending = False
-        if intent["test"] and allocations:
-            comparison, test_pending = self.test(request, allocations[0], remaining, observation)
-            comparisons.append(comparison)
+        with self.nodes.node(self.test, request["case_id"]) as node:
+            if intent["test"] and allocations:
+                comparison, test_pending = self.test(request, allocations[0], remaining, observation)
+                comparisons.append(comparison)
+                if test_pending:
+                    node.update(status="REVIEW", detail="test_feasibility_unresolved")
+            else:
+                node.update(status="SKIPPED", detail="no_test_request_or_funded_candidate")
 
-        funded = ", ".join(f"{a['ad_variant_id']} in {scope_by_id[a['scope']['scope_id']]['region']} "
-                           f"${a['allocation_usd']:g}" for a in allocations)
-        blocks = "; ".join(f"{c['ad_id']} in {c['scope_id']}: {', '.join(c['reasons'])}"
-                           for c in candidates if c["reasons"])
-        rationale = (f"Allocate {funded}. " if funded else "No evidence-backed allocation. ")
-        rationale += f"Retain ${remaining:g}. Rank qualifying placements by {request['objective']} under the applicable limits."
-        if blocks:
-            rationale += " Excluded or deferred: " + blocks + "."
-        trace = {"case_id": request["case_id"], "brief": self.store.briefs.get(request["campaign_id"]),
-                 "intent": intent, "candidate_checks": candidates, "comparison_ids": sorted(comparison_ids),
-                 "creative_observation": observation, "test_feasibility_unresolved": test_pending,
-                 "source_ids": list(citations)}
-        return {"case_id": request["case_id"], "allocations_json": allocations,
-                "unallocated_budget_usd": remaining, "decision_metrics_json": decisions,
-                "creative_recommendations_json": creative, "comparisons_json": comparisons,
-                "evidence_refs_json": [{"source_id": k, "detail": v} for k, v in citations.items()],
-                "rationale": rationale}, trace
+        def assemble_case_output():
+            funded = ", ".join(f"{a['ad_variant_id']} in {scope_by_id[a['scope']['scope_id']]['region']} "
+                               f"${a['allocation_usd']:g}" for a in allocations)
+            blocks = "; ".join(f"{c['ad_id']} in {c['scope_id']}: {', '.join(c['reasons'])}"
+                               for c in candidates if c["reasons"])
+            rationale = (f"Allocate {funded}. " if funded else "No evidence-backed allocation. ")
+            rationale += f"Retain ${remaining:g}. Rank qualifying placements by {request['objective']} under the applicable limits."
+            if blocks:
+                rationale += " Excluded or deferred: " + blocks + "."
+            trace = {"case_id": request["case_id"], "brief": self.store.briefs.get(request["campaign_id"]),
+                     "intent": intent, "candidate_checks": candidates, "comparison_ids": sorted(comparison_ids),
+                     "creative_observation": observation, "test_feasibility_unresolved": test_pending,
+                     "source_ids": list(citations)}
+            return {"case_id": request["case_id"], "allocations_json": allocations,
+                    "unallocated_budget_usd": remaining, "decision_metrics_json": decisions,
+                    "creative_recommendations_json": creative, "comparisons_json": comparisons,
+                    "evidence_refs_json": [{"source_id": k, "detail": v} for k, v in citations.items()],
+                    "rationale": rationale}, trace
+
+        with self.nodes.node(assemble_case_output, request["case_id"]):
+            return assemble_case_output()
 
     @staticmethod
     def rank(request, metric):
