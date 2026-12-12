@@ -18,3 +18,4 @@ __pycache__/
 /code/evaluation/scored_traces.jsonl
 
 /runs/
+sync-personal.sh
