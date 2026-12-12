@@ -27,6 +27,7 @@ THRESHOLD = re.compile(
 CONDITIONAL = re.compile(r"\b(?:unless|except(?: when| for| if)?|provided(?: that)?|if|when|only for)\b", re.I)
 MATERIAL = re.compile(
     r"\b(?:must|shall|require[sd]?|prohibit(?:ed)?|forbid(?:den)?|(?:may|can) only|only if|unless|"
+    r"exclud\w*|reject\w*|disqualif\w*|rule out|ineligible|"
     r"only (?:fund|spend|book|reserve|allocate)|(?:fund|spend|book|reserve|allocate) only|"
     r"do not|don.t|never|no (?:more|less|fewer) than|at (?:least|most)|strictly (?:above|below)|"
     r"floor|ceiling|cap(?:ped)?|threshold|maximum|minimum)\b", re.I)
@@ -36,8 +37,9 @@ DECISION = re.compile(
 NEGATED_REQUIREMENT = re.compile(
     r"\b(?:does not|do not|don.t|not) require\b|\b(?:need not|does not need to|not required to)\b", re.I)
 MEASUREMENT_DEFINITION = re.compile(
-    r"^\s*(?:(?:the|each|an?)\s+)?(?:qualifying\s+)?(?:order|request|claim|install|checkout|signup|unit)"
-    r"\s+must\s+(?:have been|be)\s+(?:paid|fulfilled|retained|completed|confirmed|verified)\b", re.I)
+    r"^\s*(?:count\b|credit\b|deduplicate\b|(?:(?:the|each|an?)\s+)?(?:qualifying\s+)?"
+    r"(?:order|request|claim|install|checkout|signup|unit)\s+must\s+(?:have been|be)\s+"
+    r"(?:paid|fulfilled|retained|completed|confirmed|verified)\b)", re.I)
 ROLLOUT_ACTION = re.compile(r"\b(?:budget|spend|fund|allocat\w*|book\w*|reserv\w*|placement)\b", re.I)
 ALIASES = {
     "live_mode_misrouting_rate": r"live[- ]mode (?:misrout\w*|routing (?:errors?|failures?))",
@@ -45,7 +47,26 @@ ALIASES = {
     "confirmed_outcomes": r"(?:confirmed|settled|verified) (?:qualifying )?(?:outcomes?|results?)",
 }
 SENTENCES = re.compile(r"(?<=[.!?])\s+|\n+")
-CONTROL_KEYS = {"source_text", "source_id", "extractor", "sources"}
+APPROVAL = (r"(?:(?:prior|formal|written)\s+)?(?:approv(?:al|ed)|authori[sz](?:ation|ed)|"
+            r"sign[- ]off|signed approval|clearance|consent)\b")
+CLAUSE_BREAK = re.compile(
+    r"\s*(?:,\s*)?\b(?:and|but|as well as|along with)\s+"
+    r"(?=(?:(?:also|then|must|shall|require[sd]?|obtain|secure|get|provide|have|show)\s+)*"
+    r"(?:(?:a|an|the)\s+)?" + APPROVAL + r"|(?:also\s+)?"
+    r"(?:require[sd]?|must|shall|obtain|secure|exclude|reject|satisfy|document)\b)", re.I)
+EXCLUSION = r"(?:exclude|reject|disqualify|rule out|do not (?:fund|book|select)|never (?:fund|book|select))"
+EXCLUSION_CUE = re.compile(
+    r"\b(?:" + EXCLUSION + r"|ineligible|excluded|rejected|disqualified)\b", re.I)
+EXCLUDED_SUBJECT = re.compile(
+    r"(?:^|[,;]\s*)(?:please\s+)?" + EXCLUSION +
+    r"\s+(?:(?:all|any|the)\s+)?(?:options?|ads?|variants?|placements?|candidates?|bookings?|lines?)"
+    r"\s+(?:with|having|that (?:have|recorded|generated|achieved))\s*$", re.I)
+PASSIVE_EXCLUSION = re.compile(
+    r"^\s*(?:(?:any|all|the)\s+)?(?:options?|ads?|variants?|placements?|candidates?|bookings?|lines?)"
+    r"\s+(?:with|having|that (?:have|recorded|generated|achieved))\s*$", re.I)
+PASSIVE_END = re.compile(r"\b(?:are|is|will be|must be|should be)\s+(?:ineligible|excluded|rejected|disqualified)\b", re.I)
+COMPLEMENT = {"<": ">=", "<=": ">", ">": "<=", ">=": "<", "=": "!=", "!=": "="}
+CONTROL_KEYS = {"source_text", "source_id", "extractor", "sources", "covered_text"}
 
 
 @dataclass
@@ -166,6 +187,18 @@ def named_condition(text, scopes):
     return {"field": "region", "operator": "=", "value": match} if match else None
 
 
+def threshold_polarity(before, after):
+    if not EXCLUSION_CUE.search(f"{before} {after}"):
+        return "include"
+    # A conjunction under an exclusion can change whether a single bound
+    # suffices to disqualify an option. Leave that scope to review.
+    compound = re.search(r"\b(?:and|or|but|unless|except)\b", after, re.I)
+    if not compound and (EXCLUDED_SUBJECT.search(before) or (
+            PASSIVE_EXCLUSION.fullmatch(before) and PASSIVE_END.search(after))):
+        return "exclude"
+    return None
+
+
 def threshold_rules(sentence, metrics):
     for metric in sorted(metrics | {"confirmed_outcomes"}):
         label = r"[\s_-]+".join(map(re.escape, metric.split("_")))
@@ -182,49 +215,74 @@ def threshold_rules(sentence, metrics):
             unit = "percent" if match["percent"] else "count"
             if not match["percent"] and metric.endswith(("_rate", "_share", "_pct")) and metric != "live_mode_misrouting_rate":
                 continue
+            polarity = threshold_polarity(before, after)
+            if polarity is None:
+                continue
+            op = normalize_operator(match["op"])
+            if polarity == "exclude":
+                op = COMPLEMENT[op]
             yield {"kind": "metric_limit", "metric": metric, "unit": unit,
-                   "operator": match["op"], "limit": limit}
+                   "operator": op, "limit": limit}
+
+
+def material_clauses(sentence):
+    clauses = []
+    for segment in sentence.split(";"):
+        # With a compound exclusion, preserving the predicate is safer than
+        # reading one conjunct as a standalone eligibility requirement.
+        pieces = [segment] if EXCLUSION_CUE.search(segment) else CLAUSE_BREAK.split(segment)
+        clauses.extend(piece.strip() for piece in pieces if piece.strip())
+    return clauses
 
 
 def regex_rules(text, source_id, scopes, metrics, campaign=False):
     rules = []
-    for sentence in SENTENCES.split(text):
-        if NEGATED_REQUIREMENT.search(sentence):
-            continue
-        conditions, exceptions = [], []
-        core = sentence
-        lead = re.match(r"^(?:if|when|for)\s+([^,]+),\s*(.+)$", sentence, re.I)
-        if lead and (condition := named_condition(lead[1], scopes)):
-            conditions.append(condition)
-            core = lead[2]
-        marker = CONDITIONAL.search(core)
-        if marker:
-            prefix, suffix = core[:marker.start()].strip(), core[marker.end():].strip(" .")
-            if not prefix or not (condition := named_condition(suffix, scopes)):
-                # An unparsed qualifying clause must not turn into an unconditional gate.
-                continue
-            core = prefix.rstrip(",")
-            (exceptions if re.match(r"unless|except", marker[0], re.I) else conditions).append(condition)
+    for original in SENTENCES.split(text):
+        for sentence in material_clauses(original):
+            rules.extend(regex_clause(sentence, original, source_id, scopes, metrics, campaign))
+    return rules
 
-        matches = list(rule_constraints(core))
-        if not campaign or MATERIAL.search(core):
-            matches.extend(threshold_rules(core, metrics))
-        for scope in scopes:
-            if not (region := scope.get("region")):
-                continue
-            label = re.escape(region)
-            if re.search(r"\b(?:exclude|do not fund|no (?:spend|budget) for)\s+" + label + r"\b|\b" +
-                         label + r"\s+(?:(?:buy|slot|placement)\s+)?(?:is|has)\s+"
-                         r"(?:closed|ended|out of|no longer|paused)\b", core, re.I):
-                matches.append({"kind": "allocation_restriction", "dimension": "region",
-                                "mode": "exclude", "values": [region]})
-        if re.search(r"\b(?:no more than|at most|only) (?:one|1) (?:placement|booking|allocation|ad)\b", core, re.I):
-            matches.append({"kind": "maximum_allocations", "limit": 1})
-        for raw in matches:
-            rule = canonical({**raw, "source_text": sentence, "applies_if": conditions,
-                              "except_if": exceptions}, source_id, "regex")
-            if rule:
-                rules.append(rule)
+
+def regex_clause(sentence, original, source_id, scopes, metrics, campaign):
+    rules = []
+    if NEGATED_REQUIREMENT.search(sentence):
+        return rules
+    conditions, exceptions = [], []
+    core = sentence
+    lead = re.match(r"^(?:if|when|for)\s+([^,]+),\s*(.+)$", sentence, re.I)
+    if lead and (condition := named_condition(lead[1], scopes)):
+        conditions.append(condition)
+        core = lead[2]
+    marker = CONDITIONAL.search(core)
+    if marker:
+        prefix, suffix = core[:marker.start()].strip(), core[marker.end():].strip(" .")
+        if not prefix or not (condition := named_condition(suffix, scopes)):
+            # An unparsed qualifying clause must not turn into an unconditional gate.
+            return rules
+        core = prefix.rstrip(",")
+        (exceptions if re.match(r"unless|except", marker[0], re.I) else conditions).append(condition)
+
+    matches = list(rule_constraints(core))
+    if EXCLUSION_CUE.search(core):
+        matches = [rule for rule in matches if rule["kind"] != "minimum_confirmed_outcomes"]
+    if not campaign or MATERIAL.search(core):
+        matches.extend(threshold_rules(core, metrics))
+    for scope in scopes:
+        if not (region := scope.get("region")):
+            continue
+        label = re.escape(region)
+        if re.search(r"\b(?:exclude|do not fund|no (?:spend|budget) for)\s+" + label + r"\b|\b" +
+                     label + r"\s+(?:(?:buy|slot|placement)\s+)?(?:is|has)\s+"
+                     r"(?:closed|ended|out of|no longer|paused)\b", core, re.I):
+            matches.append({"kind": "allocation_restriction", "dimension": "region",
+                            "mode": "exclude", "values": [region]})
+    if re.search(r"\b(?:no more than|at most|only) (?:one|1) (?:placement|booking|allocation|ad)\b", core, re.I):
+        matches.append({"kind": "maximum_allocations", "limit": 1})
+    for raw in matches:
+        rule = canonical({**raw, "source_text": original, "applies_if": conditions,
+                          "except_if": exceptions}, source_id, "regex")
+        if rule:
+            rules.append({**rule, "covered_text": sentence})
     return rules
 
 
@@ -239,7 +297,7 @@ def signature(rule):
 def same_source_span(left, right):
     if left["source_id"] != right["source_id"]:
         return False
-    a, b = left["source_text"], right["source_text"]
+    a, b = (r.get("covered_text", r["source_text"]) for r in (left, right))
     return a in b or b in a
 
 
@@ -276,6 +334,8 @@ def merge(rules):
                 disputed.update((signature(left), signature(right)))
                 quotes = sorted({left["source_text"], right["source_text"]}, key=lambda value: (-len(value), value))
                 conflict = {"source_id": left["source_id"], "source_text": quotes[0], "source_quotes": quotes,
+                            "conflict_type": "semantic_vs_regex" if left["extractor"] != right["extractor"] else
+                            f"{left['extractor']}_vs_{right['extractor']}",
                             "interpretations": [left, right], "reason": reason}
                 if conflict not in conflicts:
                     conflicts.append(conflict)
@@ -284,7 +344,7 @@ def merge(rules):
         key = signature(rule)
         if key not in disputed:
             entry = merged.setdefault(key, {**rule, "sources": []})
-            provenance = {k: rule[k] for k in ("source_text", "source_id", "extractor")}
+            provenance = {k: rule[k] for k in ("source_text", "source_id", "extractor", "covered_text") if k in rule}
             if provenance not in entry["sources"]:
                 entry["sources"].append(provenance)
     return list(merged.values()), conflicts
@@ -303,7 +363,9 @@ def semantic_extract(model, request, brief, metrics):
         "(dimension, mode=allow/exclude, values); ad_contribution (ad_id, amount); full_budget_reservation "
         "(only when the request explicitly requires full-budget alternatives with projected net value). "
         "Use exact available metric keys, or confirmed_outcomes for outcome counts. Use the count of "
-        "live_mode_misrouting_rate for live-mode errors. Preserve strict inequalities and negation. "
+        "live_mode_misrouting_rate for live-mode errors. Encode the requirement for eligible options. "
+        "For excluded options, complement the excluded predicate before emitting a bound. "
+        "Preserve strict inequalities, negation and compound conditions. "
         "For conditional rules add applies_if and except_if; each is a conjunction of {field, operator, value} "
         "predicates, using ad_id, scope_id, region, country, audience, channel, confirmed_outcomes, "
         "or proven_option (true/false). "
@@ -317,6 +379,11 @@ def material(sentence):
     return (bool(MATERIAL.search(sentence) and DECISION.search(sentence))
             and not NEGATED_REQUIREMENT.search(sentence)
             and not (MEASUREMENT_DEFINITION.search(sentence) and not ROLLOUT_ACTION.search(sentence)))
+
+
+def ambiguous_exclusion(sentence, metrics):
+    return (EXCLUSION_CUE.search(sentence) and THRESHOLD.search(sentence)
+            and not any(threshold_rules(sentence, metrics)))
 
 
 def scope_value(value):
@@ -358,6 +425,10 @@ def extract(request, brief, scopes, metrics, model=None):
                     rule = canonical(raw, source_id, "semantic") if key == "rules" else None
                     if NEGATED_REQUIREMENT.search(quote):
                         continue
+                    if rule and rule["kind"] == "metric_limit" and any(
+                            quote in sentence and ambiguous_exclusion(sentence, metrics)
+                            for sentence in SENTENCES.split(text)):
+                        continue
                     if (rule and rule["kind"] == "allocation_restriction" and raw["source"] == "brief"
                             and not material(quote)):
                         continue
@@ -374,33 +445,37 @@ def extract(request, brief, scopes, metrics, model=None):
                                                   "reason": reason if isinstance(reason, str) and reason.strip()
                                                   else "The semantic interpretation is not executable."})
     result.rules, result.conflicts = merge(local + semantic_rules)
-    covered = [r["source_text"] for r in local + semantic_rules]
+    covered = [(r["source_id"], r.get("covered_text", r["source_text"])) for r in local + semantic_rules]
     reservation = any(r["kind"] == "full_budget_reservation" for r in result.rules)
     supplemental = {r["metric"] for r in result.rules if r["kind"] == "metric_limit"
                     and r["metric"] != request["secondary_metric"]}
     for text, source_id in sources.values():
-        for sentence in SENTENCES.split(text):
-            if not material(sentence):
-                continue
-            if any(quote in sentence or sentence in quote for quote in covered):
-                continue
-            if reservation and re.search(
-                    r"signed contribution terms.*\bceiling\b|at most one.*leave.*positive net value", sentence, re.I):
-                continue
-            if len(supplemental) == 1 and re.search(
-                    r"\bboth (?:safety )?(?:checks|audits)\b|\b(?:floor|ceiling)\b.*\b(?:separately|independently)\b",
-                    sentence, re.I) and not THRESHOLD.search(sentence):
-                continue
-            # A restatement of the request's named, structured secondary threshold.
-            repeats = list(threshold_rules(sentence, {request["secondary_metric"]}))
-            if len(supplemental) == 1 and re.search(r"\b(?:audited|reviewed|measured) rate\b", sentence, re.I):
-                repeats.extend(threshold_rules(
-                    re.sub(r"\b(?:audited|reviewed|measured) rate\b", request["secondary_metric"], sentence, flags=re.I),
-                    {request["secondary_metric"]}))
-            if any(r["metric"] == request["secondary_metric"] and r["unit"] == "percent"
-                   and number(r["limit"]) == number(request["secondary_limit_pct"])
-                   and normalize_operator(r["operator"]) == request["secondary_operator"] for r in repeats):
-                continue
-            result.unresolved.append({"source_id": source_id, "source_text": sentence,
-                                      "reason": "Material rollout language has no independently verified interpretation."})
+        for original in SENTENCES.split(text):
+            for sentence in material_clauses(original):
+                if not (material(sentence) or (sentence != original and material(original))):
+                    continue
+                if any(origin == source_id and quote in sentence for origin, quote in covered):
+                    continue
+                if reservation and re.search(
+                        r"signed contribution terms.*\bceiling\b|at most one.*leave.*positive net value", sentence, re.I):
+                    continue
+                if len(supplemental) == 1 and re.search(
+                        r"\bboth (?:safety )?(?:checks|audits)\b|\b(?:floor|ceiling)\b.*\b(?:separately|independently)\b",
+                        sentence, re.I) and not THRESHOLD.search(sentence):
+                    continue
+                # A restatement of the request's named, structured secondary threshold.
+                repeats = list(threshold_rules(sentence, {request["secondary_metric"]}))
+                if len(supplemental) == 1 and re.search(r"\b(?:audited|reviewed|measured) rate\b", sentence, re.I):
+                    repeats.extend(threshold_rules(
+                        re.sub(r"\b(?:audited|reviewed|measured) rate\b", request["secondary_metric"], sentence, flags=re.I),
+                        {request["secondary_metric"]}))
+                if any(r["metric"] == request["secondary_metric"] and r["unit"] == "percent"
+                       and number(r["limit"]) == number(request["secondary_limit_pct"])
+                       and normalize_operator(r["operator"]) == request["secondary_operator"] for r in repeats):
+                    continue
+                reason = ("Exclusion polarity or scope is ambiguous."
+                          if ambiguous_exclusion(sentence, metrics)
+                          else "Material rollout language has no independently verified interpretation.")
+                result.unresolved.append({"source_id": source_id, "source_text": sentence,
+                                          "sentence_text": original, "reason": reason})
     return result

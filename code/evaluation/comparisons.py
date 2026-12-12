@@ -12,9 +12,15 @@ OMISSION = re.compile(
     r"(?:comparison|test|experiment|arm|result)\b[^.!?]{0,65}\b(?:pending|unavailable|not (?:yet )?"
     r"(?:reported|settled|completed|comparable)))\b", re.I)
 FIELDS = re.compile(r"\s*[,;|]\s*")
-NUMBER = r"(?:unavailable|pending|[-+]?\d+(?:[.,]\d+)?)"
-PRIMARY = re.compile(r"\bprimary\s+(" + NUMBER + r")\b", re.I)
-SECONDARY = re.compile(r"\bsecondary\s+(" + NUMBER + r")%?", re.I)
+NUMBER = r"(?:unavailable|pending|[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:e[+-]?\d+)?)(?![\w.,]\d|\w)"
+PRIMARY = re.compile(r"\bprimary(?:\s+metric)?(?:\s*[:=]\s*|\s+)\$?\s*(" + NUMBER + r")", re.I)
+SECONDARY = re.compile(r"\bsecondary(?:\s+metric)?(?:\s*[:=]\s*|\s+)(" + NUMBER + r")%?", re.I)
+SPEND = re.compile(r"\$\s*(" + NUMBER + r")\s+spend\b|\bspend\s*(?::|=|\bwas\b)\s*\$?\s*(" + NUMBER + r")", re.I)
+OUTCOMES = re.compile(r"(" + NUMBER + r")\s+(?:confirmed\s+)?qualifying outcomes?\b|"
+                      r"\b(?:qualifying )?outcomes?\s*[:=]\s*(" + NUMBER + r")", re.I)
+RATE_PAIR = re.compile(SECONDARY.pattern + r"\s*\(\s*(" + NUMBER + r")\s*/\s*(" + NUMBER + r")", re.I)
+NUMERATOR = re.compile(r"\bnumerator\s*[:=]\s*(" + NUMBER + r")", re.I)
+DENOMINATOR = re.compile(r"\bdenominator\s*[:=]\s*(" + NUMBER + r")", re.I)
 LIMIT = re.compile(r"\bmeets limit:\s*(true|false|none)\b", re.I)
 ATTRIBUTION = re.compile(r"\b(?:alone|solely|caused|proves? (?:that|the effect)|isolates? the effect)\b", re.I)
 CAUTION = re.compile(r"\b(?:cannot|can't|does not|do not|not|rather than|unable to)\s+"
@@ -30,18 +36,76 @@ def parts(values):
             if part.strip()}
 
 
-def check_number(pattern, text, expected):
-    match = pattern.search(text)
-    if not match:
-        return None
-    value = match[1].replace(",", "")
+def numeric_value(token):
+    value = token.replace(",", "")
     if value.casefold() in ("pending", "unavailable"):
-        return expected is None
-    if expected is None:
-        return False
-    # The plan renders rounded values. Derive tolerance from the published precision.
-    places = len(value.partition(".")[2])
-    return abs(Decimal(value) - expected) <= Decimal("0.5").scaleb(-places)
+        return None
+    return Decimal(value)
+
+
+def precision(token, count=False):
+    value = numeric_value(token)
+    if value is None or (count and "e" not in token.casefold()):
+        return Decimal(0)
+    return Decimal("0.5").scaleb(value.as_tuple().exponent)
+
+
+def matching_number(token, expected, count=False):
+    observed = numeric_value(token)
+    if observed is None or expected is None:
+        return observed is None and expected is None
+    return abs(observed - expected) <= precision(token, count)
+
+
+def all_tokens(pattern, text):
+    return [next(group for group in match.groups() if group is not None) for match in pattern.finditer(text)]
+
+
+def verify_arm_numbers(text, arm, request):
+    spend, outcomes = all_tokens(SPEND, text), all_tokens(OUTCOMES, text)
+    primary, secondary = all_tokens(PRIMARY, text), all_tokens(SECONDARY, text)
+    pairs = list(RATE_PAIR.finditer(text))
+    numerators = all_tokens(NUMERATOR, text) + [pair[2] for pair in pairs]
+    denominators = all_tokens(DENOMINATOR, text) + [pair[3] for pair in pairs]
+    mismatches = [label for label, tokens, expected, count in (
+        ("spend", spend, arm.spend, False), ("qualifying outcomes", outcomes, arm.count, True),
+        ("secondary numerator", numerators, arm.numerator, True),
+        ("secondary denominator", denominators, arm.denominator, True),
+        ("primary metric", primary, arm.primary, False), ("secondary metric", secondary, arm.rate, False),
+    ) if any(not matching_number(token, expected, count) for token in tokens)]
+    if mismatches:
+        return mismatches, False
+
+    # Use intervals so independently rounded displays can still describe
+    # the same underlying cost or rate.
+    for metric, numerator, denominator in (
+            (primary if request["objective"] == "cost_per_outcome" else [], spend, outcomes),
+            (secondary, numerators, denominators)):
+        if not (metric and numerator and denominator):
+            continue
+        value, num, den = map(numeric_value, (metric[0], numerator[0], denominator[0]))
+        if value is None or num is None or den is None or den <= 0:
+            continue
+        is_rate = metric is secondary
+        numerator_error = precision(numerator[0], count=is_rate)
+        denominator_error = precision(denominator[0], count=True)
+        if den <= denominator_error:
+            continue
+        factor = 100 if is_rate else 1
+        low = factor * max(0, num - numerator_error) / (den + denominator_error)
+        high = factor * (num + numerator_error) / (den - denominator_error)
+        if value + precision(metric[0]) < low or value - precision(metric[0]) > high:
+            mismatches.append("secondary metric arithmetic" if is_rate else "primary metric arithmetic")
+    return mismatches, not (primary and secondary)
+
+
+def check_finding_numbers(text, label, metrics, request, failures, review):
+    mismatches, incomplete = verify_arm_numbers(text, metrics, request)
+    if mismatches:
+        failures.append(f"Published finding disagrees with cutoff evidence for {label} "
+                        f"({', '.join(mismatches)}).")
+    elif incomplete:
+        review.append(f"Cannot verify both arm metrics for {label}.")
 
 
 def check_comparisons(request, row, source, scopes, deliveries, rules, measure, failures, review):
@@ -112,16 +176,22 @@ def check_comparisons(request, row, source, scopes, deliveries, rules, measure, 
             # Match each arm's consolidated finding before any component or next arm.
             arm_markers = "|".join(map(re.escape, arms))
             match = re.search(r"\b" + re.escape(arm_id) + r"\b[^:]*:\s*(.*?)(?=\b(?:" +
-                              arm_markers + r")\s*(?:\(|:)|\bComponents:|$)", finding, re.I | re.S)
+                              arm_markers + r")\s*(?:\(|:)|$)", finding, re.I | re.S)
             if not match:
                 review.append(f"Cannot verify the separate finding for {comparison_id}/{arm_id}.")
                 continue
-            text = match[1]
-            checks = [check_number(PRIMARY, text, arm.primary), check_number(SECONDARY, text, arm.rate)]
-            if False in checks:
-                failures.append(f"Published finding disagrees with cutoff evidence for {comparison_id}/{arm_id}.")
-            elif None in checks:
-                review.append(f"Cannot verify both arm metrics for {comparison_id}/{arm_id}.")
+            text, _, components = match[1].partition("Components:")
+            check_finding_numbers(text, f"{comparison_id}/{arm_id}", arm, request, failures, review)
+            if components:
+                for delivery in arms[arm_id]:
+                    delivery_id = delivery["delivery_id"]
+                    component = re.search(r"\b" + re.escape(delivery_id) +
+                                          r"\s+\([^)]*\):\s*(.*?)(?=\bdelivery_\w+\s+\(|$)", components, re.I | re.S)
+                    if component:
+                        metric = measure(request, source, by_scope[delivery["scope_id"]], delivery["ad_id"],
+                                         [delivery], [], False, allow_ineligible=True)
+                        check_finding_numbers(component[1], f"{comparison_id}/{arm_id}/{delivery_id}",
+                                              metric, request, failures, review)
             status = LIMIT.search(text)
             if status and arm.rate is not None:
                 threshold = Decimal(request["secondary_limit_pct"])

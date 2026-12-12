@@ -373,8 +373,11 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertEqual(recorded["review_rate"], 1)
         self.assertEqual(recorded["semantic_conflict_rate"], 1)
         self.assertEqual(recorded["additional_review_cases_from_conflicts"], 1)
+        self.assertEqual(recorded["conflict_induced_review_rate"], 1)
+        self.assertEqual(recorded["other_conflict_cases"], 0)
         saved, = report_path.with_name("extraction_conflicts.jsonl").read_text().splitlines()
         self.assertEqual(json.loads(saved)["interpretations"], conflict["interpretations"])
+        self.assertEqual(json.loads(saved)["conflict_type"], "semantic_vs_regex")
 
         clause = "If ad_41 is selected, require at least 21 confirmed outcomes."
         gated = {**request, "question": clause}
@@ -383,6 +386,74 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertIn("below required minimum 21", detail)
         excepted = {**request, "question": "Require at least 21 confirmed outcomes unless ad_41 is selected."}
         self.assertEqual(audit(excepted, row, {}, self.store)[0], "PASS")
+
+    def test_evaluator_exclusion_polarity_and_partial_clause_coverage(self):
+        request = next(r for r in csv_rows(self.dataset / "marketing_requests.csv") if r["case_id"] == "case_43")
+        model = Mock()
+        model.ask.return_value = None
+        planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "clauses.jsonl"))
+        row, _ = planner.analyze(request, interpret(model, request))
+        for operator, value, verdict in (("fewer than", 21, "FAIL"), ("fewer than", 20, "PASS"),
+                                          ("at most", 19, "PASS"), ("at most", 20, "FAIL")):
+            with self.subTest(operator=operator, value=value):
+                q = {**request, "question": f"Exclude all options with {operator} {value} confirmed outcomes."}
+                extraction = extract_case(q, self.store)
+                rule, = extraction.rules
+                self.assertEqual((rule["operator"], rule["limit"]), (">=", value + (operator == "at most")))
+                self.assertEqual(audit(q, row, {}, self.store, extraction)[0], verdict)
+        ambiguous = {**request, "question": "Exclude only options with fewer than 21 confirmed outcomes."}
+        extraction = extract_case(ambiguous, self.store)
+        self.assertFalse(extraction.rules)
+        self.assertIn("polarity", extraction.unresolved[0]["reason"])
+        self.assertEqual(audit(ambiguous, row, {}, self.store, extraction)[0], "REVIEW")
+
+        quote = "Require at least 9 confirmed outcomes and written approval from Finance before funding."
+        combined = {**request, "question": quote}
+        model.ask.return_value = {"rules": [{
+            "kind": "minimum_confirmed_outcomes", "limit": 9, "source": "question", "source_text": quote,
+        }], "unresolved": []}
+        for provider in (None, model):
+            extraction = extract_case(combined, self.store, provider)
+            rule, = extraction.rules
+            self.assertEqual((rule["operator"], rule["limit"]), (">=", 9))
+            self.assertEqual([item["source_text"] for item in extraction.unresolved],
+                             ["written approval from Finance before funding."])
+            self.assertEqual(audit(combined, row, {}, self.store, extraction)[0], "REVIEW")
+
+        contradictory = {**request, "question":
+                         "Require at least 21 confirmed outcomes. Require fewer than 20 confirmed outcomes."}
+        stats_path = self.work / "partial-constraints.md"
+        self.assertEqual(report(stats_path, [combined, contradictory], [row, row], [{}, {}], self.dataset),
+                         {"REVIEW": 2})
+        stats = json.loads(stats_path.with_name("evaluation_stats.json").read_text())
+        self.assertEqual(stats["unresolved_extraction_rate"], 0.5)
+        self.assertEqual(stats["extraction_conflict_cases"], 1)
+        self.assertEqual(stats["other_conflict_cases"], 1)
+        self.assertEqual(stats["semantic_conflict_cases"], 0)
+        self.assertEqual(stats["conflict_induced_review_rate"], 0)
+
+    def test_comparison_rejects_corrupted_raw_arm_numbers(self):
+        request = next(r for r in csv_rows(self.dataset / "marketing_requests.csv") if r["case_id"] == "case_41")
+        model = Mock()
+        model.ask.return_value = None
+        planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "arm-numbers.jsonl"))
+        row, _ = planner.analyze(request, interpret(model, request))
+        verdict, detail = audit(request, row, {}, self.store)
+        self.assertEqual(verdict, "PASS", detail)
+        for original, mutated, label in (
+            ("77 qualifying outcomes", "999 qualifying outcomes", "qualifying outcomes"),
+            ("$665.35 spend", "$999.35 spend", "spend"),
+            ("56/770", "99/770", "secondary numerator"),
+            ("56/770", "56/999", "secondary denominator"),
+        ):
+            with self.subTest(label=label):
+                bad = deepcopy(row)
+                comparison = next(item for item in bad["comparisons_json"]
+                                  if item["status"] == "analyzed" and original in item["finding"])
+                comparison["finding"] = comparison["finding"].replace(original, mutated, 1)
+                verdict, detail = audit(request, bad, {}, self.store)
+                self.assertEqual(verdict, "FAIL", detail)
+                self.assertIn(f"({label})", detail)
 
     def test_completed_comparison_findings_mutations_and_legitimate_omissions(self):
         request = csv_rows(self.dataset / "sample_marketing_requests.csv")[0]
