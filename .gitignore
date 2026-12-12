@@ -16,6 +16,9 @@ __pycache__/
 /agent-trace/
 /submission-stage/
 /code/evaluation/scored_traces.jsonl
+/code/evaluation/extracted_constraints.jsonl
+/code/evaluation/extraction_conflicts.jsonl
+/code/evaluation/evaluation_stats.json
 
 /runs/
 sync-personal.sh

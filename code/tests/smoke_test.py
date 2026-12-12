@@ -19,7 +19,8 @@ sys.path.insert(0, str(CODE_DIR))
 
 from agent import Planner, meets_limit
 from evidence import Evidence
-from evaluation.main import audit
+from evaluation.main import audit, extract_case, report
+from evaluation.extraction import extract
 from logging_config import UTCFormatter
 from main import FIELDS, load_local_env, run, select_requests
 from models import Model, interpret
@@ -238,7 +239,7 @@ class WorkflowSmokeTests(unittest.TestCase):
         hold = plan(routing)
         switcher = requests["case_43"]
         switcher_valid = plan(switcher)
-        stricter = {**switcher, "question": switcher["question"].replace("at least 9", "at least 21")}
+        stricter = {**switcher, "question": "Require at least 21 confirmed outcomes before funding."}
         stricter_hold = plan(stricter)
         extra_limit = {**stricter_hold, "allocations_json": switcher_valid["allocations_json"],
                        "unallocated_budget_usd": 0}
@@ -279,6 +280,151 @@ class WorkflowSmokeTests(unittest.TestCase):
             verdict, detail = audit(sample, over_capacity, {}, self.store)
         self.assertEqual(verdict, "FAIL", detail)
         self.assertIn("projected fulfillment exceeds remaining capacity 6", detail)
+
+    def test_independent_extraction_paraphrases_negation_and_conditions(self):
+        request = {"case_id": "synthetic", "campaign_id": "campaign", "secondary_metric": "delivery_accuracy",
+                   "secondary_limit_pct": "90", "secondary_operator": ">="}
+        scopes = [{"region": "Boston"}, {"region": "Seattle"}]
+        question = ("For Boston, require no fewer than nine confirmed outcomes. "
+                    "Delivery accuracy must not be below 95% except for Seattle. "
+                    "Do not require at least 100 confirmed outcomes. "
+                    "Live-mode misroutes must be less than 2.")
+        result = extract({**request, "question": question}, "", scopes,
+                         {"delivery_accuracy", "live_mode_misrouting_rate"})
+        self.assertFalse(result.unresolved)
+        rules = {rule["metric"]: rule for rule in result.rules}
+        minimum = rules["confirmed_outcomes"]
+        self.assertEqual((minimum["operator"], minimum["limit"]), (">=", 9))
+        self.assertEqual(minimum["applies_if"], [{"field": "region", "operator": "=", "value": "boston"}])
+        accuracy = rules["delivery_accuracy"]
+        self.assertEqual((accuracy["operator"], accuracy["limit"]), (">=", 95))
+        self.assertEqual(accuracy["except_if"], [{"field": "region", "operator": "=", "value": "seattle"}])
+        self.assertEqual((rules["live_mode_misrouting_rate"]["operator"],
+                          rules["live_mode_misrouting_rate"]["limit"]), ("<=", 1))
+
+        strict = extract({**request, "question": "Delivery accuracy must be strictly above 95 percent."},
+                         "", scopes, {"delivery_accuracy"})
+        self.assertEqual((strict.rules[0]["operator"], strict.rules[0]["limit"]), (">", 95))
+        fallback = extract({**request, "question": "Only fund when the creative meets sign-off."},
+                           "", scopes, {"delivery_accuracy"})
+        self.assertTrue(fallback.unresolved)
+        model = Mock()
+        quote = "Only purchase Facebook Feed inventory."
+        model.ask.return_value = {"rules": [{
+            "kind": "allocation_restriction", "dimension": "channel", "mode": "allow",
+            "values": ["Facebook Feed"], "source": "question", "source_text": quote,
+        }], "unresolved": []}
+        semantic = extract({**request, "question": quote}, "", [{"channel": "facebook_feed"}],
+                           {"delivery_accuracy"}, model)
+        self.assertEqual(semantic.rules[0]["values"], ["facebook_feed"])
+        unsupported = extract({**request, "question": quote}, "", [{"channel": "other_feed"}],
+                              {"delivery_accuracy"}, model)
+        self.assertFalse(unsupported.rules)
+        self.assertTrue(unsupported.unresolved)
+        contribution = "The signed contribution is $22 per qualifying unit for ad_09."
+        model.ask.return_value = {"rules": [{
+            "kind": "ad_contribution", "ad_id": "ad_09", "amount": 22, "source": "question",
+            "source_text": contribution,
+        }], "unresolved": []}
+        prices = extract({**request, "question": contribution}, "", [], {"delivery_accuracy"}, model)
+        self.assertFalse(prices.conflicts)
+        self.assertEqual(len(prices.rules), 1)
+        self.assertEqual(len(prices.rules[0]["sources"]), 2)
+
+    def test_evaluator_reconciles_equivalence_and_records_material_conflict(self):
+        request = next(r for r in csv_rows(self.dataset / "marketing_requests.csv") if r["case_id"] == "case_43")
+        model = Mock()
+        model.ask.return_value = None
+        planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "semantic.jsonl"))
+        row, _ = planner.analyze(request, interpret(model, request))
+        quote = next(rule["source_text"] for rule in extract_case(request, self.store).rules
+                     if rule.get("metric") == "confirmed_outcomes")
+        self.assertEqual(extract_case(request, self.store).rules[0]["applies_if"],
+                         [{"field": "proven_option", "operator": "=", "value": False}])
+        semantic = {"kind": "metric_limit", "metric": "confirmed_outcomes", "unit": "count",
+                    "operator": ">", "source": "question", "source_text": quote}
+        model.ask.return_value = {"rules": [{**semantic, "limit": 8}], "unresolved": []}
+        equivalent = extract_case(request, self.store, model)
+        self.assertEqual(len(equivalent.rules), 1)
+        self.assertEqual(len(equivalent.rules[0]["sources"]), 2)
+        self.assertEqual(equivalent.conflicts, [])
+        self.assertEqual(audit(request, row, {}, self.store, equivalent)[0], "PASS")
+        model.ask.reset_mock()
+        model.ask.return_value = {"rules": [{**semantic, "limit": 9}], "unresolved": []}
+        conflicting = extract_case(request, self.store, model)
+        model.ask.assert_called_once()
+        conflict, = conflicting.conflicts
+        self.assertEqual(conflict["source_text"], quote)
+        self.assertEqual({rule["limit"] for rule in conflict["interpretations"]}, {9, 10})
+        self.assertTrue(conflict["reason"])
+        stats = {}
+        verdict, detail = audit(request, row, {}, self.store, conflicting, stats)
+        self.assertEqual(verdict, "REVIEW", detail)
+        self.assertTrue(stats["additional_conflict_review"])
+        report_path = self.work / "semantic-evaluation.md"
+        self.assertEqual(report(report_path, [request], [row], [{}], self.dataset, model=model),
+                         {"REVIEW": 1})
+        stats_file = report_path.with_name("evaluation_stats.json")
+        recorded = json.loads(stats_file.read_text())
+        self.assertEqual(recorded["review_rate"], 1)
+        self.assertEqual(recorded["semantic_conflict_rate"], 1)
+        self.assertEqual(recorded["additional_review_cases_from_conflicts"], 1)
+        saved, = report_path.with_name("extraction_conflicts.jsonl").read_text().splitlines()
+        self.assertEqual(json.loads(saved)["interpretations"], conflict["interpretations"])
+
+        clause = "If ad_41 is selected, require at least 21 confirmed outcomes."
+        gated = {**request, "question": clause}
+        verdict, detail = audit(gated, row, {}, self.store)
+        self.assertEqual(verdict, "FAIL", detail)
+        self.assertIn("below required minimum 21", detail)
+        excepted = {**request, "question": "Require at least 21 confirmed outcomes unless ad_41 is selected."}
+        self.assertEqual(audit(excepted, row, {}, self.store)[0], "PASS")
+
+    def test_completed_comparison_findings_mutations_and_legitimate_omissions(self):
+        request = csv_rows(self.dataset / "sample_marketing_requests.csv")[0]
+        model = Mock()
+        model.ask.return_value = None
+        planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "comparisons.jsonl"))
+        row, _ = planner.analyze(request, interpret(model, request))
+        self.assertEqual(audit(request, row, {}, self.store)[0], "PASS")
+        no_completed = {**row, "comparisons_json": [c for c in row["comparisons_json"] if c["status"] != "analyzed"]}
+        verdict, detail = audit(request, no_completed, {}, self.store)
+        self.assertEqual(verdict, "FAIL", detail)
+        self.assertIn("Required completed comparison", detail)
+        for change, expected_reason in (
+            (lambda comparison: comparison["arms"].pop(), "Wrong arms"),
+            (lambda comparison: comparison.update(finding=""), "Required arm findings"),
+            (lambda comparison: comparison.update(
+                finding=comparison["finding"].replace("primary 9 USD", "primary 999 USD")), "disagrees with cutoff evidence"),
+        ):
+            bad = deepcopy(row)
+            comparison = next(c for c in bad["comparisons_json"] if c["status"] == "analyzed")
+            change(comparison)
+            verdict, detail = audit(request, bad, {}, self.store)
+            self.assertEqual(verdict, "FAIL", detail)
+            self.assertIn(expected_reason, detail)
+        original = next(c for c in row["comparisons_json"] if c["status"] == "analyzed")
+        comp_id = original["comparison_id"]
+        too_late = {(comp_id,): [{**arm, "reported_on": "2099-01-01"}
+                               for arm in self.store.arms[(comp_id,)]]}
+        explained = {**no_completed, "rationale": "No completed comparison was available at cutoff.",
+                     "evidence_refs_json": [r for r in row["evidence_refs_json"] if r["source_id"] != comp_id]}
+        with patch.dict(self.store.arms, too_late):
+            verdict, detail = audit(request, explained, {}, self.store)
+            self.assertEqual(verdict, "PASS", detail)
+        waived = {**request, "question": "Use the settled rollout metrics. Skip completed comparisons."}
+        verdict, detail = audit(waived, no_completed, {}, self.store)
+        self.assertEqual(verdict, "PASS", detail)
+        varied = "Video format changed from video to text. The CTA changed as well."
+        compound = deepcopy(row)
+        comparison = next(c for c in compound["comparisons_json"] if c["status"] == "analyzed")
+        comparison["varied"] = [varied]
+        comparison["finding"] += " The video format alone caused the lift."
+        changed = {(comp_id,): [{**arm, "changed_element": varied} for arm in self.store.arms[(comp_id,)]]}
+        with patch.dict(self.store.arms, changed):
+            verdict, detail = audit(request, compound, {}, self.store)
+        self.assertEqual(verdict, "FAIL", detail)
+        self.assertIn("single-element causal attribution is unsupported", detail)
 
     def test_http_429_retries_are_bounded_without_network(self):
         with patch.dict(os.environ, {

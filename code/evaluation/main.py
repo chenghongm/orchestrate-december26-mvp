@@ -5,6 +5,7 @@ import math
 import re
 import sys
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -12,13 +13,16 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from constraints import booking_economics, rule_constraints
+from constraints import booking_economics
+from evaluation.comparisons import check_comparisons
+from evaluation.extraction import Extraction, extract, merge
 from evidence import Evidence
 
 
 CENT = Decimal("0.01")
 EPSILON = Decimal("0.000001")
-OPERATORS = {"<=": lambda a, b: a <= b, ">=": lambda a, b: a >= b, "=": lambda a, b: a == b}
+OPERATORS = {"<=": lambda a, b: a <= b, ">=": lambda a, b: a >= b, "=": lambda a, b: a == b,
+             "<": lambda a, b: a < b, ">": lambda a, b: a > b, "!=": lambda a, b: a != b}
 
 
 def decimal(number):
@@ -51,34 +55,16 @@ def secondary_evidence(source, deliveries, metric, cutoff, unit):
     return (Decimal(numerator) if unit == "count" else Decimal(100) * numerator / denominator), ids
 
 
-def allocation_rules(request, brief, scopes):
-    question = request["question"]
-    rules = [{**rule, "source_id": source_id}
-             for text, source_id in ((question, request["case_id"]), (brief, request["campaign_id"]))
-             for rule in rule_constraints(text)]
-    for scope in scopes:
-        if not scope["region"]:
-            continue
-        region = re.escape(scope["region"])
-        exclusion = re.search(
-            r"\b(?:exclude|do not fund|no budget for)\s+" + region + r"\b|\b" + region +
-            r"\s+(?:(?:buy|slot|placement)\s+)?(?:is|has)\s+(?:closed|ended|out of|no longer|paused)\b",
-            question, re.I)
-        if exclusion:
-            rules.append({"kind": "allocation_restriction", "dimension": "region", "mode": "exclude",
-                          "values": [scope["region"]], "source_id": request["case_id"],
-                          "source_text": exclusion.group()})
-    return rules
-
-
 def unresolved_rollout(request, rules):
     question = request["question"]
     if any(rule["kind"] == "full_budget_reservation" for rule in rules):
-        question = question.replace("Use at most one and leave the budget unallocated if neither offers positive net value.", "")
+        question = re.sub(r"[^.!?]*\b(?:leave|retain|hold)\b[^.!?]*\bpositive net value\b[^.!?]*[.!?]?",
+                          "", question, flags=re.I)
     for rule in rules:
-        question = question.replace(rule["source_text"], "")
+        for quote in rule.get("sources", [rule]):
+            question = question.replace(quote["source_text"], "")
     if any(rule["kind"] == "metric_limit" for rule in rules):
-        question = re.sub(r"Spend only if both safety checks pass\.", "", question, flags=re.I)
+        question = re.sub(r"[^.!?]*\bonly if both (?:safety )?(?:checks|audits)\b[^.!?]*[.!?]?", "", question, flags=re.I)
     unsupported = re.search(
         r"\b(?:book at most one|one complete block|fixed (?:media )?(?:bookings?|reservations?)|"
         r"signed (?:block|amount|quotes?)|(?:do not|don't|never) (?:fund|split|allocate|book)|"
@@ -112,22 +98,22 @@ class Candidate:
     blockers: list[str] = field(default_factory=list)
     unknown: list[str] = field(default_factory=list)
     refs: set[str] = field(default_factory=set)
-    safety: list[tuple[str, Decimal | None]] = field(default_factory=list)
+    safety: dict[tuple[str, str, str], Decimal | None] = field(default_factory=dict)
 
     @property
     def label(self):
         return f"{self.ad_id}/{self.scope_id}"
 
 
-def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reservation):
+def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reservation, allow_ineligible=False):
     cutoff = request["as_of"]
     budget = decimal(request["budget_usd"])
     scope_id = scope["scope_id"]
     c = Candidate(scope_id, ad_id, budget)
     c.refs.update([scope_id, *(d["delivery_id"] for d in deliveries)])
     ad = source.ads.get(ad_id)
-    if scope["eligible"] == 0 or (ad and (ad["ad_source"] != "campaign" or
-                                          ad["campaign_id"] != request["campaign_id"])):
+    if not allow_ineligible and (scope["eligible"] == 0 or (ad and (ad["ad_source"] != "campaign" or
+                                          ad["campaign_id"] != request["campaign_id"]))):
         c.blockers.append("ineligible scope or ad")
         return c
     if scope["eligible"] is None or not ad:
@@ -170,14 +156,49 @@ def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reserva
     elif c.count <= 0:
         c.blockers.append("zero confirmed qualifying outcomes")
 
+    def matches(predicates):
+        uncertain = False
+        for predicate in predicates:
+            field_name = predicate["field"]
+            actual = {"ad_id": ad_id, "confirmed_outcomes": c.count}.get(field_name, scope.get(field_name))
+            if actual is None:
+                uncertain = True
+                continue
+            actual = actual.casefold() if isinstance(actual, str) else actual
+            if not OPERATORS[predicate["operator"]](actual, predicate["value"]):
+                return False
+        return None if uncertain else True
+
+    active = []
+    for rule in rules:
+        applies = matches(rule["applies_if"])
+        excepted = matches(rule["except_if"]) if rule["except_if"] else False
+        if applies is False or excepted is True:
+            continue
+        if applies is None or excepted is None:
+            if (rule.get("metric") == "confirmed_outcomes" and c.count is not None
+                    and OPERATORS[rule["operator"]](c.count, rule["limit"])):
+                # This candidate satisfies the threshold even if its condition applies.
+                continue
+            c.unknown.append(f"Cannot establish applicability of {rule['source_text']!r}")
+            continue
+        active.append(rule)
     configured_metrics = [(request["secondary_metric"], "percent", request["secondary_operator"],
                            decimal(request["secondary_limit_pct"]))]
     configured_metrics.extend((r["metric"], r["unit"], r["operator"], decimal(r["limit"]))
-                              for r in rules if r["kind"] == "metric_limit")
+                              for r in active if r["kind"] == "metric_limit")
     for index, (metric, unit, operator, limit) in enumerate(configured_metrics):
+        if metric == "confirmed_outcomes":
+            result, refs = c.count, set()
+            if result is not None and not OPERATORS[operator](result, limit):
+                c.blockers.append(f"{result} confirmed outcomes below required minimum {limit}"
+                                  if operator == ">=" else f"{result} confirmed outcomes violates {operator} {limit}")
+            elif result is None:
+                c.unknown.append("missing confirmed outcomes for a request threshold")
+            continue
         result, refs = secondary_evidence(source, deliveries, metric, cutoff, unit)
         c.refs.update(refs)
-        c.safety.append((operator, result))
+        c.safety[(metric, unit, operator)] = result
         if index == 0:
             c.rate = result
         if result is None:
@@ -185,9 +206,7 @@ def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reserva
         elif not OPERATORS[operator](result, limit):
             c.blockers.append(f"{metric} violates {operator} {limit} ({result:.4g})")
 
-    for rule in rules:
-        if rule["kind"] == "minimum_confirmed_outcomes" and c.count is not None and c.count < rule["limit"]:
-            c.blockers.append(f"{c.count} confirmed outcomes below required minimum {rule['limit']}")
+    for rule in active:
         if rule["kind"] == "allocation_restriction":
             actual = ad_id if rule["dimension"] == "ad_id" else scope.get(rule["dimension"])
             if actual is None:
@@ -227,7 +246,15 @@ def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reserva
     return c
 
 
-def audit(request, row, trace, source):
+def extract_case(request, source, model=None):
+    scopes, deliveries = source.case(request)
+    ids = {d["delivery_id"] for d in deliveries}
+    metrics = {metric for (delivery_id, metric) in source.secondary if delivery_id in ids}
+    metrics.add(request["secondary_metric"])
+    return extract(request, source.briefs.get(request["campaign_id"], ""), scopes, metrics, model)
+
+
+def audit(request, row, trace, source, extraction=None, diagnostics=None):
     failures, review = [], []
     case_id = request["case_id"]
     cutoff = request["as_of"]
@@ -239,9 +266,12 @@ def audit(request, row, trace, source):
         groups[delivery["scope_id"], delivery["ad_id"]].append(delivery)
     by_scope = {scope["scope_id"]: scope for scope in scopes}
     brief = source.briefs.get(request["campaign_id"], "")
-    rules = allocation_rules(request, brief, scopes)
-    ambiguous = unresolved_rollout(request, rules)
-    if ambiguous or not brief:
+    extraction = extraction if extraction is not None else extract_case(request, source)
+    rules = extraction.rules
+    covered = rules + [rule for conflict in extraction.conflicts for rule in conflict["interpretations"]]
+    unresolved = unresolved_rollout(request, covered) or bool(extraction.unresolved)
+    ambiguous = unresolved or bool(extraction.conflicts)
+    if unresolved or not brief:
         review.append("Review unresolved rollout wording or missing campaign brief.")
     reservation = any(r["kind"] == "full_budget_reservation" for r in rules)
     slot_limit = min((int(r["limit"]) for r in rules if r["kind"] == "maximum_allocations"), default=math.inf)
@@ -358,15 +388,19 @@ def audit(request, row, trace, source):
                     review.append(f"Cannot compare {chosen.label} with {alternative.label}: "
                                   f"{'; '.join(alternative.unknown)}.")
                     continue
-                checks = [(operator, value, other) for (operator, value), (_, other)
-                          in zip(chosen.safety, alternative.safety, strict=True)]
-                if (all(OPERATORS[operator](other, value) for operator, value, other in checks)
+                if chosen.safety.keys() != alternative.safety.keys():
+                    continue
+                checks = [(key[2], value, alternative.safety[key]) for key, value in chosen.safety.items()]
+                directions = {"<": "<=", ">": ">=", "!=": "="}
+                if (all(OPERATORS[directions.get(operator, operator)](other, value)
+                        for operator, value, other in checks)
                         and (alternative.score > chosen.score + EPSILON or
                              any(other != value for _, value, other in checks))):
                     failures.append(f"{chosen.label} is dominated by feasible {alternative.label} at the same spend.")
                     break
 
     audit_citations(request, row, source, scopes, deliveries, refs, failures, review)
+    check_comparisons(request, row, source, scopes, deliveries, rules, evaluate_candidate, failures, review)
     if trace.get("test_feasibility_unresolved"):
         review.append("Check unresolved requested test pricing, timing, or capacity.")
     question = request["question"]
@@ -376,6 +410,19 @@ def audit(request, row, trace, source):
     if re.search(r"\b(?:draft|write|create) (?:an? |the )?(?:new )?(?:creative brief|ad copy|headline)\b",
                  question, re.I) and not row["creative_recommendations_json"]:
         review.append("Check the requested creative deliverable.")
+    if diagnostics is not None:
+        diagnostics["additional_conflict_review"] = False
+        if extraction.conflicts and not failures:
+            # Measure the increase against the regex fallback plus undisputed
+            # semantic rules. This counterfactual is for statistics, not the verdict.
+            local = extract_case(request, source)
+            fallback_rules, conflicts = merge(local.rules + extraction.rules)
+            if not local.conflicts and not conflicts:
+                without_conflict = Extraction(fallback_rules, extraction.unresolved)
+                baseline, _ = audit(request, row, trace, source, without_conflict)
+                diagnostics["additional_conflict_review"] = baseline == "PASS"
+    if extraction.conflicts:
+        review.append("Unresolved material extraction conflict; see extraction_conflicts.jsonl.")
     if failures or review:
         return ("FAIL" if failures else "REVIEW"), " ".join(dict.fromkeys(failures + review))
     relevant = [c for key, c in candidates.items()
@@ -444,21 +491,48 @@ def audit_citations(request, row, source, scopes, deliveries, refs, failures, re
         review.append(f"Unrelated or unverified citations: {', '.join(sorted(unrelated))}.")
 
 
-def report(path, requests, rows, traces, dataset, nodes=None):
+def report(path, requests, rows, traces, dataset, nodes=None, model=None, workers=4):
     independent = Evidence(dataset)
     lines = ["# Case evaluation", "", "| Case | Verdict | Reason |", "|---|---|---|"]
-    totals = {}
-    for request, row, trace in zip(requests, rows, traces, strict=True):
-        if nodes is None:
-            verdict, note = audit(request, row, trace, independent)
-        else:
-            with nodes.node(audit, request["case_id"]) as node:
-                verdict, note = audit(request, row, trace, independent)
-                node["status"] = {"PASS": "SUCCEEDED", "REVIEW": "REVIEW", "FAIL": "FAILED"}[verdict]
-                node["detail"] = f"verdict:{verdict}"
-        totals[verdict] = totals.get(verdict, 0) + 1
-        lines.append(f"| {request['case_id']} | {verdict} | {note.replace('|', '/')} |")
+    totals, conflicts, extracted = {}, [], []
+    unresolved_cases = semantic_cases = conflict_cases = conflict_only_reviews = 0
+    with ThreadPoolExecutor(max_workers=workers if model is not None else 1) as executor:
+        extractions = executor.map(lambda request: extract_case(request, independent, model), requests)
+        for request, row, trace, extraction in zip(requests, rows, traces, extractions, strict=True):
+            details = {}
+            if nodes is None:
+                verdict, note = audit(request, row, trace, independent, extraction, details)
+            else:
+                with nodes.node(audit, request["case_id"]) as node:
+                    verdict, note = audit(request, row, trace, independent, extraction, details)
+                    node["status"] = {"PASS": "SUCCEEDED", "REVIEW": "REVIEW", "FAIL": "FAILED"}[verdict]
+                    node["detail"] = f"verdict:{verdict}"
+            totals[verdict] = totals.get(verdict, 0) + 1
+            lines.append(f"| {request['case_id']} | {verdict} | {note.replace('|', '/')} |")
+            semantic_cases += extraction.semantic_available
+            unresolved_cases += bool(extraction.unresolved)
+            conflict_cases += bool(extraction.conflicts)
+            conflict_only_reviews += details["additional_conflict_review"]
+            conflicts.extend({"case_id": request["case_id"], "as_of": request["as_of"],
+                              "verdict": verdict, "additional_conflict_review": details["additional_conflict_review"],
+                              **conflict} for conflict in extraction.conflicts)
+            extracted.append({"case_id": request["case_id"], "as_of": request["as_of"],
+                              "semantic_available": extraction.semantic_available, "rules": extraction.rules,
+                              "unresolved": extraction.unresolved})
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path.with_name("extraction_conflicts.jsonl").write_text(
+        "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in conflicts), encoding="utf-8")
+    path.with_name("extracted_constraints.jsonl").write_text(
+        "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in extracted), encoding="utf-8")
+    count = len(requests)
+    stats = {"cases": count, "verdicts": totals, "review_rate": totals.get("REVIEW", 0) / count if count else 0,
+             "semantic_extraction_cases": semantic_cases, "unresolved_extraction_cases": unresolved_cases,
+             "semantic_conflict_cases": conflict_cases, "semantic_conflict_rate": conflict_cases / count if count else 0,
+             "semantic_conflict_rate_among_extracted": (
+                 len({r["case_id"] for r in extracted if r["semantic_available"]} &
+                     {r["case_id"] for r in conflicts}) / semantic_cases if semantic_cases else None),
+             "additional_review_cases_from_conflicts": conflict_only_reviews}
+    path.with_name("evaluation_stats.json").write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
     return totals
 
 
@@ -469,6 +543,8 @@ if __name__ == "__main__":
     parser.add_argument("--requests", type=Path, default=Path("dataset/marketing_requests.csv"))
     parser.add_argument("--output", type=Path, default=Path("output.csv"))
     parser.add_argument("--evaluation-dir", type=Path, default=Path("code/evaluation"))
+    parser.add_argument("--semantic", action="store_true", help="Use the configured model for independent extraction.")
+    parser.add_argument("--env-file", type=Path, help="Optional python-dotenv configuration for --semantic.")
     args = parser.parse_args()
     with args.requests.open(newline="", encoding="utf-8") as file:
         requests = list(csv.DictReader(file))
@@ -479,5 +555,18 @@ if __name__ == "__main__":
             if field.endswith("_json"):
                 row[field] = json.loads(value)
         row["unallocated_budget_usd"] = float(row["unallocated_budget_usd"])
-    traces = [json.loads(line) for line in (args.evaluation_dir / "scored_traces.jsonl").read_text().splitlines()]
-    print(report(args.evaluation_dir / "evaluation.md", requests, rows, traces, args.dataset))
+    from models import Model
+    if args.env_file:
+        from dotenv import load_dotenv
+        load_dotenv(args.env_file, override=False)
+    model = Model() if args.semantic else None
+    if model is not None and not model.configured:
+        model = None
+    request_by_id = {request["case_id"]: request for request in requests}
+    selected = [request_by_id[row["case_id"]] for row in rows]
+    trace_path = args.evaluation_dir / "scored_traces.jsonl"
+    traces = {trace["case_id"]: trace for trace in map(json.loads, trace_path.read_text().splitlines())} \
+        if trace_path.exists() else {}
+    args.evaluation_dir.mkdir(parents=True, exist_ok=True)
+    print(report(args.evaluation_dir / "evaluation.md", selected, rows,
+                 [traces.get(row["case_id"], {}) for row in rows], args.dataset, model=model))
