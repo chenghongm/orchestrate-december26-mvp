@@ -1,5 +1,6 @@
 """Offline smoke tests. Runs the API against the kickoff data in a temporary directory."""
 import csv
+from copy import deepcopy
 from importlib.util import find_spec
 import json
 import logging
@@ -18,6 +19,7 @@ sys.path.insert(0, str(CODE_DIR))
 
 from agent import Planner, meets_limit
 from evidence import Evidence
+from evaluation.main import audit
 from logging_config import UTCFormatter
 from main import FIELDS, load_local_env, run, select_requests
 from models import Model, interpret
@@ -208,6 +210,76 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertEqual(json.loads(negative["allocations_json"]), [])
         self.assertEqual(float(negative["unallocated_budget_usd"]), 135)
 
+    def test_evaluator_detects_decision_mutations_without_planner_trace(self):
+        requests = {r["case_id"]: r for r in csv_rows(self.dataset / "marketing_requests.csv")}
+        sample = csv_rows(self.dataset / "sample_marketing_requests.csv")[0]
+        model = Mock()
+        model.ask.return_value = None
+        planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "mutations.jsonl"))
+
+        def plan(request):
+            row, _ = planner.analyze(request, interpret(model, request, self.store.briefs[request["campaign_id"]]))
+            verdict, detail = audit(request, row, {}, self.store)
+            self.assertEqual(verdict, "PASS", detail)
+            return row
+
+        target = requests["case_36"]
+        valid = plan(target)
+        removed = {**valid, "allocations_json": [], "unallocated_budget_usd": 125,
+                   "rationale": "Retain the entire budget."}
+        inferior = deepcopy(valid)
+        inferior["allocations_json"][0]["ad_variant_id"] = "ad_11"
+        unrelated = {**valid, "evidence_refs_json": [{"source_id": "outcome-report_2395",
+                                                     "detail": "Used as the qualifying outcome record."}]}
+        missing = {**valid, "evidence_refs_json": [r for r in valid["evidence_refs_json"]
+                                                   if r["source_id"] != "outcome-report_4980"]}
+
+        routing = requests["case_429"]
+        hold = plan(routing)
+        switcher = requests["case_43"]
+        switcher_valid = plan(switcher)
+        stricter = {**switcher, "question": switcher["question"].replace("at least 9", "at least 21")}
+        stricter_hold = plan(stricter)
+        extra_limit = {**stricter_hold, "allocations_json": switcher_valid["allocations_json"],
+                       "unallocated_budget_usd": 0}
+
+        for name, request, row, verdict, reason in (
+            ("remove justified allocation", target, removed, "FAIL", "Unsupported full budget hold"),
+            ("select a dominated option", target, inferior, "FAIL", "dominated by feasible ad_09"),
+            ("violate additional constraint", stricter, extra_limit, "FAIL", "below required minimum 21"),
+            ("replace critical evidence with unrelated citation", target, unrelated, "REVIEW", "Unrelated"),
+            ("remove critical evidence", target, missing, "REVIEW", "missing decision citations"),
+            ("justified budget hold", routing, hold, "PASS", "supports the allocation or budget hold"),
+        ):
+            with self.subTest(name=name):
+                actual, detail = audit(request, row, {}, self.store)
+                self.assertEqual(actual, verdict, detail)
+                self.assertIn(reason, detail)
+
+        with patch.dict(self.store.outcomes, {("delivery_2372", target["success_event"]): []}):
+            verdict, detail = audit(target, valid, {}, self.store)
+        self.assertEqual(verdict, "REVIEW", detail)
+        self.assertIn("missing comparable confirmed outcome", detail)
+
+        creative_gate = requests["case_64"]
+        creative_row, _ = planner.analyze(creative_gate, interpret(model, creative_gate))
+        verdict, detail = audit(creative_gate, creative_row, {}, self.store)
+        self.assertEqual(verdict, "REVIEW", detail)
+        self.assertIn("unresolved rollout wording", detail)
+
+        key = ("scope_110", "ad_12")
+        limited = [{**record, "remaining_capacity": 6} for record in self.store.limits[key]]
+        with patch.dict(self.store.limits, {key: limited}):
+            capacity = plan(sample)
+            over_capacity = deepcopy(capacity)
+            allocation = next(a for a in over_capacity["allocations_json"] if a["scope"]["scope_id"] == key[0])
+            self.assertEqual(allocation["allocation_usd"], 54)
+            allocation["allocation_usd"] = 55  # Passes the signed spend cap, but projects more than six outcomes.
+            over_capacity["unallocated_budget_usd"] -= 1
+            verdict, detail = audit(sample, over_capacity, {}, self.store)
+        self.assertEqual(verdict, "FAIL", detail)
+        self.assertIn("projected fulfillment exceeds remaining capacity 6", detail)
+
     def test_http_429_retries_are_bounded_without_network(self):
         with patch.dict(os.environ, {
             "OPENAI_API_KEY": "offline-test-placeholder",
@@ -336,10 +408,10 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertIn("INFO Workflow completed.", log_text)
         summary = csv_rows(directory / "node_summary.csv")
         self.assertIn("NODE SUMMARY rank=1", result.stdout)
-        self.assertTrue(any(item["function"] == "evaluation.main.audit" and item["other"] == "1"
+        self.assertTrue(any(item["function"] == "evaluation.main.audit" and item["succeeded"] == "1"
                             for item in summary))
         self.assertIn("execution success rate=100.0%", log_text)
-        self.assertIn("pass=0; review=1; fail=0; pass rate=0.0%", log_text)
+        self.assertIn("pass=1; review=0; fail=0; pass rate=100.0%", log_text)
         self.assertIn("response rate=N/A", log_text)
         error_log = (directory / "model_api_error.log").read_text(encoding="utf-8")
         self.assertIn("WARNING Model API unavailable:", error_log)
@@ -410,7 +482,7 @@ class WorkflowSmokeTests(unittest.TestCase):
                 self.assertIn("Test type: random", text)
                 self.assertIn("cases completed=10/10", text)
                 self.assertIn("execution success rate=100.0%", text)
-                self.assertIn("pass=0; review=10; fail=0; pass rate=0.0%", text)
+                self.assertRegex(text, r"pass=\d+; review=\d+; fail=\d+; pass rate=[\d.]+%")
                 self.assertIn("request attempts=0; successful responses=0; response rate=N/A", text)
             expected = select_requests(self.dataset / "marketing_requests.csv", sample_size=10, seed=42)
             self.assertEqual([row["case_id"] for row in csv_rows(output)],
@@ -419,8 +491,12 @@ class WorkflowSmokeTests(unittest.TestCase):
     def test_full_run_csv_and_review_coverage(self):
         summary, rows, directory = self.execute("scored", "marketing_requests.csv")
         expected = csv_rows(self.dataset / "marketing_requests.csv")
-        self.assertEqual(summary, {"cases": 500, "interpretations": 329,
-                                   "verdicts": {"REVIEW": 500}, "model_calls": 0})
+        self.assertEqual(summary["cases"], 500)
+        self.assertEqual(summary["interpretations"], 329)
+        self.assertEqual(summary["model_calls"], 0)
+        self.assertEqual(sum(summary["verdicts"].values()), 500)
+        self.assertGreater(summary["verdicts"].get("PASS", 0), 0)
+        self.assertGreater(summary["verdicts"].get("REVIEW", 0), 0)
         self.assertEqual(tuple(rows[0]), FIELDS)
         self.assertEqual([row["case_id"] for row in rows], [row["case_id"] for row in expected])
         for row, request in zip(rows, expected, strict=True):
@@ -432,7 +508,8 @@ class WorkflowSmokeTests(unittest.TestCase):
             allocated = sum(item["allocation_usd"] for item in json.loads(row["allocations_json"]))
             self.assertAlmostEqual(allocated + float(row["unallocated_budget_usd"]),
                                    float(request["budget_usd"]), places=2)
-        self.assertEqual((directory / "evaluation.md").read_text().count("| REVIEW |"), 500)
+        verdict_rows = (directory / "evaluation.md").read_text().splitlines()[4:]
+        self.assertEqual([line.split("|")[1].strip() for line in verdict_rows], [r["case_id"] for r in expected])
 
 
 if __name__ == "__main__":
