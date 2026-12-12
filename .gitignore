@@ -1,0 +1,26 @@
+# Local credentials and Python artifacts
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.py[cod]
+
+# Separately granted challenge inputs and local observations
+/dataset/
+/code/observations.json
+
+# Run artifacts and coding transcripts
+/runs/
+/output.csv
+/log.txt
+/code.zip
+/chat_transcript.zip
+/agent-trace/
+/agent-trace.zip
+/submission-stage/
+/code/evaluation/*.md
+/code/evaluation/*.log
+/code/evaluation/*.txt
+/code/evaluation/*.csv
+/code/evaluation/*.jsonl

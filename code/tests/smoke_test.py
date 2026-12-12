@@ -1,0 +1,327 @@
+"""Offline smoke tests. Runs the API against the kickoff data in a temporary directory."""
+import csv
+from importlib.util import find_spec
+import json
+import logging
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+CODE_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(CODE_DIR))
+
+from agent import meets_limit
+from evidence import Evidence
+from logging_config import UTCFormatter
+from main import FIELDS, load_local_env, run, select_requests
+from models import Model
+from node_trace import NodeTrace
+
+
+def csv_rows(path):
+    with path.open(newline="", encoding="utf-8") as file:
+        return list(csv.DictReader(file))
+
+
+class WorkflowSmokeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dataset = Path(os.environ.get("ORCHESTRATE_TEST_DATASET", CODE_DIR.parent / "dataset"))
+        temporary = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temporary.cleanup)
+        cls.work = Path(temporary.name)
+        cls.store = Evidence(cls.dataset)
+
+    def execute(self, name, request_file, case_ids=()):
+        directory = self.work / name
+        output = directory / "output.csv"
+        with patch.dict(os.environ, {
+            "OPENAI_API_KEY": "",
+            "ORCHESTRATE_MODEL": "",
+            "ORCHESTRATE_TEXT_CONCURRENCY": "4",
+            "ORCHESTRATE_VISION_CONCURRENCY": "2",
+        }):
+            with self.assertLogs("models", level="WARNING") as logs:
+                summary = run(self.dataset, self.dataset / request_file, output, directory, case_ids=case_ids)
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("OPENAI_API_KEY, ORCHESTRATE_MODEL", logs.output[0])
+        self.assertIn("Python fallback", logs.output[0])
+        return summary, csv_rows(output), directory
+
+    def test_starbucks_sample_allocation_and_observation(self):
+        summary, rows, _ = self.execute("sample", "sample_marketing_requests.csv", ("case_01",))
+        self.assertEqual(summary["model_calls"], 0)
+        row, = rows
+        amounts = {allocation["ad_variant_id"]: allocation["allocation_usd"]
+                   for allocation in json.loads(row["allocations_json"])}
+        self.assertEqual(amounts, {"ad_12": 55, "ad_13": 110})
+        self.assertEqual(float(row["unallocated_budget_usd"]), 15)
+        creative = json.loads(row["creative_recommendations_json"])
+        if (CODE_DIR / "observations.json").is_file():
+            self.assertEqual(creative[0]["reference"], "00:03–00:04")
+        else:
+            self.assertEqual(creative, [])
+
+    def test_duplicate_interpretation_keeps_evidence_separate(self):
+        summary, rows, directory = self.execute("duplicates", "marketing_requests.csv", ("case_37", "case_526"))
+        self.assertEqual(summary["interpretations"], 1)
+        self.assertEqual([row["case_id"] for row in rows], ["case_37", "case_526"])
+        left, right = [json.loads(line) for line in (directory / "scored_traces.jsonl").read_text().splitlines()]
+        self.assertEqual(left["interpretation_group"], right["interpretation_group"])
+        left_scopes = {candidate["scope_id"] for candidate in left["candidate_checks"]}
+        right_scopes = {candidate["scope_id"] for candidate in right["candidate_checks"]}
+        self.assertTrue(left_scopes and right_scopes)
+        self.assertTrue(left_scopes.isdisjoint(right_scopes))
+
+    def test_cutoff_and_metric_cache_keep_pending_distinct_from_zero(self):
+        request = next(row for row in csv_rows(self.dataset / "sample_marketing_requests.csv")
+                       if row["case_id"] == "case_01")
+        video = self.store.metrics([self.store.delivery["delivery_03"]], request)
+        text = self.store.metrics([self.store.delivery["delivery_04"]], request)
+        later = self.store.metrics([self.store.delivery["delivery_04"]], {**request, "as_of": "2026-06-08"})
+        self.assertAlmostEqual(video["rate"], 100 / 30)
+        self.assertEqual(text["secondary_status"], "pending")
+        self.assertIsNone(text["rate"])
+        self.assertEqual(later["secondary_status"], "confirmed")
+        self.assertEqual(later["rate"], 0)
+
+    def test_secondary_limit_change_is_evaluated_separately(self):
+        self.assertIs(meets_limit(8, "confirmed", "<=", 10), True)
+        self.assertIs(meets_limit(8, "confirmed", "<=", 6), False)
+        self.assertIsNone(meets_limit(None, "pending", "<=", 10))
+
+    def test_http_429_retries_are_bounded_without_network(self):
+        with patch.dict(os.environ, {
+            "OPENAI_API_KEY": "offline-test-placeholder",
+            "ORCHESTRATE_MODEL": "mock-model",
+            "OPENAI_BASE_URL": "https://example.invalid/v1",
+            "ORCHESTRATE_TEXT_CONCURRENCY": "4",
+            "ORCHESTRATE_VISION_CONCURRENCY": "2",
+        }):
+            model = Model()
+        error = HTTPError("https://example.invalid", 429, "rate limit", {"Retry-After": "0"}, None)
+        with patch("models.urlopen", side_effect=error) as transport, patch("models.time.sleep") as sleep:
+            with self.assertLogs("models", level="WARNING") as logs:
+                self.assertIsNone(model.ask("Mocked retry check"))
+        self.assertIn("reason=http_429 attempts=3", logs.output[-1])
+        self.assertNotIn("offline-test-placeholder", "\n".join(logs.output))
+        self.assertEqual(transport.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(model.errors, [{"category": "http_429", "attempts": 3}])
+
+    def test_log_timestamp_is_utc(self):
+        formatter = UTCFormatter("%(asctime)s.%(msecs)03dZ %(levelname)s %(message)s",
+                                 datefmt="%Y-%m-%dT%H:%M:%S")
+        record = logging.LogRecord("models", logging.WARNING, "", 0, "API unavailable", (), None)
+        record.created = 0.125
+        record.msecs = 125
+        self.assertEqual(formatter.format(record), "1970-01-01T00:00:00.125Z WARNING API unavailable")
+
+    @unittest.skipUnless(find_spec("dotenv"), "optional python-dotenv dependency unavailable")
+    def test_local_dotenv_preserves_exported_values(self):
+        path = self.work / "developer.env"
+        path.write_text("OPENAI_API_KEY=local-placeholder\n"
+                        "ORCHESTRATE_MODEL=local-model\n"
+                        "OPENAI_BASE_URL=https://example.invalid/v1\n", encoding="utf-8")
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "", "ORCHESTRATE_MODEL": "exported-model"}, clear=True):
+            load_local_env(path)
+            self.assertEqual(os.environ["OPENAI_API_KEY"], "")
+            self.assertEqual(os.environ["ORCHESTRATE_MODEL"], "exported-model")
+            self.assertEqual(os.environ["OPENAI_BASE_URL"], "https://example.invalid/v1")
+        with patch.dict(os.environ, {}, clear=True):
+            load_local_env(path)
+            self.assertEqual(os.environ["OPENAI_API_KEY"], "local-placeholder")
+            self.assertEqual(os.environ["ORCHESTRATE_MODEL"], "local-model")
+
+    def test_node_trace_persists_failure_and_elapsed_time(self):
+        path = self.work / "failure" / "node_trace.jsonl"
+        tracer = NodeTrace(path)
+        def load_test_evidence():
+            raise ValueError("test failure")
+
+        with self.assertLogs("node_trace", level="INFO") as logs:
+            with self.assertRaisesRegex(ValueError, "test failure"):
+                with tracer.node(load_test_evidence, "case_test"):
+                    load_test_evidence()
+        start, end = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual(start["node_id"], end["node_id"])
+        self.assertEqual(start["status"], "RUNNING")
+        self.assertEqual(end["status"], "FAILED")
+        self.assertEqual(end["node"], load_test_evidence.__name__)
+        self.assertTrue(end["function"].endswith(load_test_evidence.__qualname__))
+        self.assertEqual(end["started_at_utc"], start["timestamp_utc"])
+        self.assertTrue(end["ended_at_utc"].endswith("Z"))
+        self.assertGreaterEqual(end["duration_ms"], 0)
+        self.assertIn("status=FAILED", logs.output[-1])
+
+    def test_node_summary_ranks_by_total_and_counts_statuses(self):
+        path = self.work / "summary" / "node_trace.jsonl"
+        tracer = NodeTrace(path)
+
+        def frequent():
+            pass
+
+        def rare():
+            pass
+
+        with patch("node_trace.perf_counter", side_effect=[0, 4, 5, 8, 9, 14, 15, 15]):
+            with self.assertLogs("node_trace", level="INFO") as logs:
+                with tracer.node(frequent):
+                    frequent()
+                with self.assertRaises(ValueError):
+                    with tracer.node(frequent):
+                        raise ValueError("test")
+                with tracer.node(rare):
+                    rare()
+                with tracer.node(frequent) as status:
+                    status["status"] = "SKIPPED"
+                tracer.write_summary()
+        first, second = csv_rows(path.with_name("node_summary.csv"))
+        self.assertTrue(first["function"].endswith(".frequent"))
+        self.assertTrue(second["function"].endswith(".rare"))
+        self.assertEqual(first["calls"], "3")
+        self.assertEqual(first["total_ms"], "7000.000")
+        self.assertEqual(first["avg_ms"], "2333.333")
+        self.assertEqual(first["max_ms"], "4000.000")
+        self.assertEqual([first["succeeded"], first["failed"], first["other"]], ["1", "1", "1"])
+        self.assertIn("NODE SUMMARY rank=1", "\n".join(logs.output))
+
+    def test_cli_persists_and_emits_runtime_logs(self):
+        directory = self.work / "cli-logging"
+        result = subprocess.run(
+            [sys.executable, str(CODE_DIR / "main.py"), "--dataset", str(self.dataset),
+             "--case", "case_37", "--output", str(directory / "output.csv"),
+             "--evaluation-dir", str(directory)],
+            env={**os.environ, "OPENAI_API_KEY": "", "ORCHESTRATE_MODEL": ""},
+            cwd=self.work, capture_output=True, text=True, check=True,
+        )
+        output_lines = result.stdout.splitlines(keepends=True)
+        self.assertEqual(json.loads(output_lines[-1])["cases"], 1)
+        log_text = (directory / "model_api_run.log").read_text(encoding="utf-8")
+        self.assertEqual(result.stderr, "")
+        self.assertEqual("".join(output_lines[:-1]), log_text)
+        self.assertIn("INFO Cases processed: 1/1.", log_text)
+        self.assertIn("NODE START node=allocate_budget status=RUNNING scope=case_37", result.stdout)
+        self.assertIn("NODE END node=allocate_budget status=SUCCEEDED scope=case_37", result.stdout)
+        events = [json.loads(line) for line in (directory / "node_trace.jsonl").read_text().splitlines()]
+        starts = {item["node_id"]: item for item in events if item["phase"] == "START"}
+        ends = {item["node_id"]: item for item in events if item["phase"] == "END"}
+        self.assertEqual(starts.keys(), ends.keys())
+        for node_id, end in ends.items():
+            self.assertEqual(end["started_at_utc"], starts[node_id]["timestamp_utc"])
+            self.assertTrue(end["ended_at_utc"].endswith("Z"))
+            self.assertGreaterEqual(end["duration_ms"], 0)
+        self.assertTrue(any(item["node"] == "interpret_group" and item["status"] == "FALLBACK"
+                            for item in ends.values()))
+        self.assertIn("INFO Workflow started.", log_text)
+        self.assertIn("WARNING Model API unavailable:", log_text)
+        self.assertIn("INFO Workflow completed.", log_text)
+        summary = csv_rows(directory / "node_summary.csv")
+        self.assertIn("NODE SUMMARY rank=1", result.stdout)
+        self.assertTrue(any(item["function"] == "evaluation.main.audit" and item["other"] == "1"
+                            for item in summary))
+        self.assertIn("execution success rate=100.0%", log_text)
+        self.assertIn("pass=0; review=1; fail=0; pass rate=0.0%", log_text)
+        self.assertIn("response rate=N/A", log_text)
+        error_log = (directory / "model_api_error.log").read_text(encoding="utf-8")
+        self.assertIn("WARNING Model API unavailable:", error_log)
+        self.assertIn("Test type: explicit IDs", error_log)
+        self.assertNotIn("Cases processed:", error_log)
+        for line in log_text.splitlines():
+            self.assertRegex(line, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z ")
+
+    def test_waiting_case_emits_heartbeat_before_completion(self):
+        from models import interpret
+        directory = self.work / "heartbeat"
+
+        def delayed_interpret(*args):
+            time.sleep(0.08)
+            return interpret(*args)
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "", "ORCHESTRATE_MODEL": "",
+                                     "ORCHESTRATE_TEXT_CONCURRENCY": "4", "ORCHESTRATE_VISION_CONCURRENCY": "2"}):
+            with patch("main.PROGRESS_INTERVAL_SECONDS", 0.01), patch("main.interpret", delayed_interpret):
+                with self.assertLogs("main", level="INFO") as logs, self.assertLogs("models", level="WARNING"):
+                    run(self.dataset, self.dataset / "marketing_requests.csv",
+                        directory / "output.csv", directory, case_ids=("case_37",))
+        self.assertTrue(any("cases=0/1" in line and "interpretations=0/1" in line for line in logs.output))
+        self.assertTrue(any("Cases processed: 1/1." in line for line in logs.output))
+
+    def test_zero_model_concurrency_fails_fast(self):
+        with patch.dict(os.environ, {"ORCHESTRATE_TEXT_CONCURRENCY": "0"}):
+            with self.assertRaisesRegex(ValueError, "ORCHESTRATE_TEXT_CONCURRENCY must be a positive integer"):
+                Model()
+
+    def test_request_selection_modes(self):
+        path = self.dataset / "marketing_requests.csv"
+        expected_rows = csv_rows(path)
+        self.assertEqual(select_requests(path, sample_size=20, selection="sequential"), expected_rows[:20])
+        sample = select_requests(path, sample_size=10, seed=42)
+        self.assertEqual(sample, select_requests(path, sample_size=10, seed=42))
+        self.assertEqual(len({row["case_id"] for row in sample}), 10)
+        self.assertNotEqual(sample, expected_rows[:10])
+        explicit = select_requests(path, case_ids=("case_526", "case_37"))
+        self.assertEqual([row["case_id"] for row in explicit], ["case_526", "case_37"])
+        with self.assertRaisesRegex(ValueError, "Unknown case IDs"):
+            select_requests(path, case_ids=("case_missing",))
+        with self.assertRaisesRegex(ValueError, "Sample size"):
+            select_requests(path, sample_size=501)
+
+    def test_cli_sample_does_not_replace_full_run_artifacts(self):
+        with tempfile.TemporaryDirectory(dir=self.work) as cwd:
+            result = subprocess.run(
+                [sys.executable, str(CODE_DIR / "main.py"), "--dataset", str(self.dataset.resolve()),
+                 "--sample-size", "10", "--selection", "random", "--seed", "42"],
+                cwd=cwd, env={**os.environ, "OPENAI_API_KEY": "", "ORCHESTRATE_MODEL": ""},
+                capture_output=True, text=True, check=True,
+            )
+            root = Path(cwd)
+            self.assertFalse((root / "output.csv").exists())
+            self.assertFalse((root / "code" / "evaluation").exists())
+            output, = (root / "runs").glob("sample-*/output.csv")
+            self.assertRegex(output.parent.name, r"^sample-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}\.\d{6}Z$")
+            index = json.loads((root / "runs" / "latest-run.json").read_text())
+            self.assertEqual(index["test_type"], "random")
+            self.assertEqual(Path(index["output_csv"]), output.resolve())
+            self.assertEqual(Path(index["runtime_log"]), output.with_name("model_api_run.log").resolve())
+            self.assertEqual(Path(index["error_log"]), output.with_name("model_api_error.log").resolve())
+            self.assertIn("Selected 10 cases (random)", result.stdout)
+            runtime_log = output.with_name("model_api_run.log").read_text()
+            error_log = output.with_name("model_api_error.log").read_text()
+            for text in (runtime_log, error_log):
+                self.assertIn("Test type: random", text)
+                self.assertIn("cases completed=10/10", text)
+                self.assertIn("execution success rate=100.0%", text)
+                self.assertIn("pass=0; review=10; fail=0; pass rate=0.0%", text)
+                self.assertIn("request attempts=0; successful responses=0; response rate=N/A", text)
+            expected = select_requests(self.dataset / "marketing_requests.csv", sample_size=10, seed=42)
+            self.assertEqual([row["case_id"] for row in csv_rows(output)],
+                             [row["case_id"] for row in expected])
+
+    def test_full_run_csv_and_review_coverage(self):
+        summary, rows, directory = self.execute("scored", "marketing_requests.csv")
+        expected = csv_rows(self.dataset / "marketing_requests.csv")
+        self.assertEqual(summary, {"cases": 500, "interpretations": 329,
+                                   "verdicts": {"REVIEW": 500}, "model_calls": 0})
+        self.assertEqual(tuple(rows[0]), FIELDS)
+        self.assertEqual([row["case_id"] for row in rows], [row["case_id"] for row in expected])
+        for row, request in zip(rows, expected, strict=True):
+            for field in FIELDS:
+                if field.endswith("_json"):
+                    items = json.loads(row[field])
+                    self.assertIsInstance(items, list)
+                    self.assertTrue(all(isinstance(item, dict) for item in items))
+            allocated = sum(item["allocation_usd"] for item in json.loads(row["allocations_json"]))
+            self.assertAlmostEqual(allocated + float(row["unallocated_budget_usd"]),
+                                   float(request["budget_usd"]), places=2)
+        self.assertEqual((directory / "evaluation.md").read_text().count("| REVIEW |"), 500)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
