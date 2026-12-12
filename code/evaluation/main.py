@@ -43,16 +43,14 @@ def settled(report, fields, cutoff):
         not report["settles_on"] or report["settles_on"] <= cutoff)
 
 
-def secondary_evidence(source, deliveries, metric, cutoff, unit):
+def secondary_counts(source, deliveries, metric, cutoff):
     reports = [snapshot(source.secondary.get((d["delivery_id"], metric), ()), cutoff) for d in deliveries]
     ids = {report["report_id"] for report in reports if report}
     if not reports or not all(settled(r, ("numerator", "denominator"), cutoff) for r in reports):
-        return None, ids
-    denominator = sum(r["denominator"] for r in reports)
-    if denominator <= 0 or len({r["window_days"] for r in reports}) != 1:
-        return None, ids
-    numerator = sum(r["numerator"] for r in reports)
-    return (Decimal(numerator) if unit == "count" else Decimal(100) * numerator / denominator), ids
+        return None, None, ids
+    if len({r["window_days"] for r in reports}) != 1:
+        return None, None, ids
+    return sum(r["numerator"] for r in reports), sum(r["denominator"] for r in reports), ids
 
 
 def unresolved_rollout(request, rules):
@@ -93,6 +91,8 @@ class Candidate:
     spend: Decimal = Decimal(0)
     primary: Decimal | None = None
     rate: Decimal | None = None
+    numerator: int | None = None
+    denominator: int | None = None
     score: Decimal | None = None
     projected: int | None = None
     blockers: list[str] = field(default_factory=list)
@@ -196,11 +196,13 @@ def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reserva
             elif result is None:
                 c.unknown.append("missing confirmed outcomes for a request threshold")
             continue
-        result, refs = secondary_evidence(source, deliveries, metric, cutoff, unit)
+        numerator, denominator, refs = secondary_counts(source, deliveries, metric, cutoff)
+        result = None if not denominator else (
+            Decimal(numerator) if unit == "count" else Decimal(100) * numerator / denominator)
         c.refs.update(refs)
         c.safety[(metric, unit, operator)] = result
         if index == 0:
-            c.rate = result
+            c.rate, c.numerator, c.denominator = result, numerator, denominator
         if result is None:
             c.unknown.append(f"missing settled {metric} evidence")
         elif not OPERATORS[operator](result, limit):
@@ -495,7 +497,7 @@ def report(path, requests, rows, traces, dataset, nodes=None, model=None, worker
     independent = Evidence(dataset)
     lines = ["# Case evaluation", "", "| Case | Verdict | Reason |", "|---|---|---|"]
     totals, conflicts, extracted = {}, [], []
-    unresolved_cases = semantic_cases = conflict_cases = conflict_only_reviews = 0
+    unresolved_cases = semantic_cases = conflict_only_reviews = 0
     with ThreadPoolExecutor(max_workers=workers if model is not None else 1) as executor:
         extractions = executor.map(lambda request: extract_case(request, independent, model), requests)
         for request, row, trace, extraction in zip(requests, rows, traces, extractions, strict=True):
@@ -511,7 +513,6 @@ def report(path, requests, rows, traces, dataset, nodes=None, model=None, worker
             lines.append(f"| {request['case_id']} | {verdict} | {note.replace('|', '/')} |")
             semantic_cases += extraction.semantic_available
             unresolved_cases += bool(extraction.unresolved)
-            conflict_cases += bool(extraction.conflicts)
             conflict_only_reviews += details["additional_conflict_review"]
             conflicts.extend({"case_id": request["case_id"], "as_of": request["as_of"],
                               "verdict": verdict, "additional_conflict_review": details["additional_conflict_review"],
@@ -525,13 +526,21 @@ def report(path, requests, rows, traces, dataset, nodes=None, model=None, worker
     path.with_name("extracted_constraints.jsonl").write_text(
         "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in extracted), encoding="utf-8")
     count = len(requests)
-    stats = {"cases": count, "verdicts": totals, "review_rate": totals.get("REVIEW", 0) / count if count else 0,
+    conflict_ids = {record["case_id"] for record in conflicts}
+    semantic_conflict_ids = {r["case_id"] for r in conflicts if r["conflict_type"] == "semantic_vs_regex"}
+    other_conflict_ids = {r["case_id"] for r in conflicts if r["conflict_type"] != "semantic_vs_regex"}
+    denominator = max(count, 1)
+    stats = {"cases": count, "verdicts": totals, "review_rate": totals.get("REVIEW", 0) / denominator,
              "semantic_extraction_cases": semantic_cases, "unresolved_extraction_cases": unresolved_cases,
-             "semantic_conflict_cases": conflict_cases, "semantic_conflict_rate": conflict_cases / count if count else 0,
+             "unresolved_extraction_rate": unresolved_cases / denominator,
+             "extraction_conflict_cases": len(conflict_ids), "extraction_conflict_rate": len(conflict_ids) / denominator,
+             "semantic_conflict_cases": len(semantic_conflict_ids),
+             "semantic_conflict_rate": len(semantic_conflict_ids) / denominator,
+             "other_conflict_cases": len(other_conflict_ids), "other_conflict_rate": len(other_conflict_ids) / denominator,
              "semantic_conflict_rate_among_extracted": (
-                 len({r["case_id"] for r in extracted if r["semantic_available"]} &
-                     {r["case_id"] for r in conflicts}) / semantic_cases if semantic_cases else None),
-             "additional_review_cases_from_conflicts": conflict_only_reviews}
+                 len(semantic_conflict_ids) / semantic_cases if semantic_cases else None),
+             "additional_review_cases_from_conflicts": conflict_only_reviews,
+             "conflict_induced_review_rate": conflict_only_reviews / denominator}
     path.with_name("evaluation_stats.json").write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
     return totals
 
