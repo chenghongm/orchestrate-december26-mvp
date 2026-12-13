@@ -84,6 +84,11 @@ def canonical_constraint(item):
         if not isinstance(values, list) or not values or not all(
                 isinstance(value, str) and value.strip() and value.casefold() in quote.casefold() for value in values):
             return None
+        # An id restriction must name real ids: "general-guide" is a description, not a scope_id, and an allow-list
+        # of it would block every placement.
+        id_format = {"ad_id": r"ad_\d+", "scope_id": r"scope_\d+"}.get(dimension)
+        if id_format and not all(re.fullmatch(id_format, value.strip(), re.I) for value in values):
+            return None
         result.update(dimension=dimension, mode=mode, values=values)
     elif kind != "full_budget_reservation":
         return None

@@ -1251,6 +1251,21 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertEqual(totals, standalone)
         self.assertEqual(path.read_text(), (self.work / "single-pass.md").read_text())
 
+    def test_id_restrictions_must_name_real_ids(self):
+        from constraints import canonical_constraint
+        # case_433: the model read "US general-guide rollout" as an allow-list of scope "general-guide", which
+        # blocked every placement. A description is not an id, so the restriction is dropped.
+        invented = {"kind": "allocation_restriction", "source_text": "US general-guide rollout",
+                    "dimension": "scope_id", "mode": "allow", "values": ["general-guide"]}
+        self.assertIsNone(canonical_constraint(invented))
+        self.assertIsNone(canonical_constraint({**invented, "dimension": "ad_id", "values": ["general"]}))
+        real = {"kind": "allocation_restriction", "source_text": "Do not fund scope_12 or ad_7.",
+                "dimension": "scope_id", "mode": "exclude", "values": ["scope_12"]}
+        self.assertEqual(canonical_constraint(real)["values"], ["scope_12"])
+        self.assertEqual(canonical_constraint({**real, "dimension": "ad_id", "values": ["ad_7"]})["values"], ["ad_7"])
+        country = {**invented, "dimension": "country", "values": ["US"]}
+        self.assertEqual(canonical_constraint(country)["values"], ["US"])
+
     def test_region_names_match_without_a_leading_article_or_country(self):
         from constraints import restriction_matches
         from evaluation.main import named_by
