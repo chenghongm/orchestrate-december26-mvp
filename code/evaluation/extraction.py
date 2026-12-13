@@ -137,6 +137,9 @@ def canonical(raw, source_id, extractor):
     exceptions = selectors(raw.get("except_if", []))
     if applies is None or exceptions is None:
         return None
+    if len(applies) == 1 and not exceptions and applies[0]["operator"] == "!=" and applies[0]["field"] in DIMENSIONS:
+        exceptions = [{**applies[0], "operator": "="}]
+        applies = []
     if kind in ("minimum_confirmed_outcomes", "metric_limit", "maximum_allocations"):
         unit = raw.get("unit", "count")
         if unit not in ("count", "percent", "fraction"):
@@ -376,9 +379,16 @@ def semantic_extract(model, request, brief, metrics):
 
 
 def material(sentence):
+    words = set(re.findall(r"\b[a-z]+\b", sentence.casefold()))
+    approval = bool(words & {"approval", "authorization", "authorisation", "clearance", "consent", "permission"}
+                    or {"sign", "off"} <= words)
+    rollout = bool(ROLLOUT_ACTION.search(sentence) or {"go", "live"} <= words or
+                   any(word.startswith(("fund", "spend", "allocat", "book", "reserv")) for word in words))
+    required_approval = approval and rollout and bool(
+        words & {"must", "shall", "only", "before", "required", "obtain", "secure", "prerequisite", "without"})
     return (bool(MATERIAL.search(sentence) and DECISION.search(sentence))
-            and not NEGATED_REQUIREMENT.search(sentence)
-            and not (MEASUREMENT_DEFINITION.search(sentence) and not ROLLOUT_ACTION.search(sentence)))
+            or required_approval) and not NEGATED_REQUIREMENT.search(sentence) and not (
+            MEASUREMENT_DEFINITION.search(sentence) and not rollout)
 
 
 def ambiguous_exclusion(sentence, metrics):

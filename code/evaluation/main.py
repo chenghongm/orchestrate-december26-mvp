@@ -14,9 +14,11 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from constraints import booking_economics
+from creative_evidence import approval, playback_windows, reviewed_windows, signed_requirements
 from evaluation.comparisons import check_comparisons
 from evaluation.extraction import Extraction, extract, merge
 from evidence import Evidence
+from planning_context import peer_extracts
 
 
 CENT = Decimal("0.01")
@@ -126,9 +128,15 @@ def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reserva
     c.refs.update(r["limit_id"] for r in limits)
     caps = [decimal(r["max_spend_usd"]) for r in limits if r["max_spend_usd"] is not None]
     capacities = [r["remaining_capacity"] for r in limits if r["remaining_capacity"] is not None]
-    if any(re.search(r"\b(?:artwork must|placement sign.off|cannot use this booking|"
-                     r"outside this booking|not in this booking)\b", r["reason"] or "", re.I) for r in limits):
-        c.unknown.append("signed creative eligibility requires verification")
+    if not allow_ineligible and ad and (terms := signed_requirements(request["question"], limits)):
+        asset = ad["media_path"]
+        facts = [reviewed_windows(source.dataset, asset, playback_windows(source, d["delivery_id"], cutoff))
+                 for d in deliveries] if asset else []
+        state = approval(terms, facts if all(facts) else [], ad)
+        if state == "fails":
+            c.blockers.append("delivered creative violates signed placement requirements")
+        elif state != "passes":
+            c.unknown.append("signed creative eligibility requires verification")
     if len({(r["max_spend_usd"], r["remaining_capacity"]) for r in limits}) > 1:
         c.unknown.append("conflicting current fulfillment or spend limits")
         # A funded amount above even the most permissive current record is
@@ -444,11 +452,14 @@ def audit_citations(request, row, source, scopes, deliveries, refs, failures, re
     cutoff = request["as_of"]
     scope_ids = {scope["scope_id"] for scope in scopes}
     all_deliveries = [d for scope_id in scope_ids for d in source.deliveries.get((scope_id,), ())]
+    peers = list(peer_extracts(source, request))
+    all_deliveries.extend(d for d in peers if d not in all_deliveries)
+    scope_ids.update(d["scope_id"] for d in peers)
     available = {request["case_id"], request["campaign_id"], *scope_ids}
     future = set()
     completed = set()
     delivery_ids = {d["delivery_id"] for d in all_deliveries}
-    visible_ids = {d["delivery_id"] for d in deliveries}
+    visible_ids = {d["delivery_id"] for d in deliveries + peers}
     for delivery in all_deliveries:
         ids = available if delivery["delivery_id"] in visible_ids else future
         ids.update((delivery["delivery_id"], delivery["ad_id"]))

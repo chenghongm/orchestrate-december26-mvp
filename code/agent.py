@@ -1,6 +1,5 @@
 """Case planner. Numerical decisions never depend on generated prose."""
 import base64
-import json
 import math
 import re
 import subprocess
@@ -9,11 +8,12 @@ from functools import lru_cache
 from pathlib import Path
 
 from constraints import booking_economics, net_value
+from creative_evidence import (NOTES, approval, playback_windows, representative_times, reviewed_windows,
+                               signed_requirements, window_label)
 from evidence import latest
+from experiment_design import experiment_design
 from models import frame
-
-OBSERVATION_PATH = Path(__file__).with_name("observations.json")
-OBSERVATIONS = json.loads(OBSERVATION_PATH.read_text()) if OBSERVATION_PATH.is_file() else {}
+from planning_context import check_peer, design_test, peer_extracts
 
 
 @lru_cache(maxsize=16000)
@@ -195,6 +195,64 @@ class Planner:
         with self.nodes.node(screen_candidates, request["case_id"]):
             candidates = screen_candidates()
 
+        comparison_deliveries = {d["delivery_id"] for d in deliveries
+                                 if any(row["reported_on"] <= cutoff
+                                        for row in self.store.comparisons.get((d["delivery_id"],), ()))}
+        observations = {}
+
+        def inspect_candidates():
+            for candidate in candidates:
+                ad_id, scope_id = candidate["ad_id"], candidate["scope_id"]
+                ad = self.store.ads[ad_id]
+                limits = self.store.ad_constraints(scope_id, ad_id, cutoff)
+                requirements = signed_requirements(request["question"], limits)
+                eligible = not any(reason in candidate["reasons"] for reason in ("NON_CLIENT_AD", "SCOPE_INELIGIBLE"))
+                examined = []
+                for delivery in candidate["deliveries"]:
+                    in_test = delivery["delivery_id"] in comparison_deliveries
+                    if not in_test and not (eligible and (requirements or intent["creative"] and not candidate["reasons"])):
+                        continue
+                    observation = self.inspect_delivery(delivery, request)
+                    observations[delivery["delivery_id"]] = observation
+                    examined.append(observation)
+                    cite(ad_id, f"Catalog caption: {ad['ad_copy']}. CTA: {ad['cta']}.")
+                    for window in observation.get("windows", []):
+                        for segment_id in window["segment_ids"]:
+                            cite(segment_id, f"{delivery['delivery_id']} delivered {window_label(window)} "
+                                 f"of {ad['media_path']}. {observation['detail']}")
+                    if observation.get("source_id") and observation["status"] == "verified":
+                        cite(observation["source_id"], observation["detail"])
+                if eligible and requirements:
+                    verdict = approval(requirements, examined, ad)
+                    candidate["creative_approval"] = {"status": verdict, "requirements": requirements}
+                    if verdict != "passes":
+                        candidate["reasons"].append("CREATIVE_REQUIREMENT_FAILED" if verdict == "fails" else
+                                                    "CREATIVE_ELIGIBILITY_UNVERIFIED")
+
+        with self.nodes.node(inspect_candidates, request["case_id"]):
+            inspect_candidates()
+
+        peer_checks = []
+        if "peer" in request["question"].lower() or re.search(r"\bdelivery_\d+\b", request["question"], re.I):
+            clients = [d for d in deliveries if scope_by_id[d["scope_id"]]["eligible"]]
+            for peer in peer_extracts(self.store, request):
+                assessment = check_peer(self.store, request, peer, clients)
+                peer_checks.append(assessment)
+                cite(peer["delivery_id"], f"{assessment['brand']} peer delivery. "
+                     f"Outcome: {assessment['peer_outcome_definition']}. "
+                     f"Engagement: {assessment['peer_engagement_definition']}.")
+                cite(peer["scope_id"], "Peer market, audience and delivery placement.")
+                cite(peer["ad_id"], f"Peer caption: {assessment['copy']} CTA: {assessment['cta']}.")
+                for source_id in assessment["source_ids"]:
+                    cite(source_id, assessment["engagement_report_details"].get(
+                        source_id, "Cutoff-eligible peer or client reporting definition and measurement window."))
+                if assessment["copy"] and re.search(r"\b(?:idea|inspir\w*|creative)\b", request["question"], re.I):
+                    creative.append({"ad_variant_id": None, "element": "peer copy and CTA",
+                                     "reference": f"“{assessment['copy']}” CTA: “{assessment['cta']}”.",
+                                     "source_id": peer["ad_id"],
+                                     "proposed_change": "Adapt the peer's explicit next step and availability cue "
+                                                        "to the client's own offer and shopping destination."})
+
         def analyze_comparisons():
             comparison_ids = {r["comparison_id"] for d in deliveries
                               for r in self.store.comparisons.get((d["delivery_id"],), ())
@@ -209,21 +267,55 @@ class Planner:
                     by_arm[arm["arm_id"]].append(self.store.delivery[arm["delivery_id"]])
                 if len(by_arm) < 2:
                     continue
-                findings = []
+                findings, arm_metrics = [], {}
                 for arm_id, ds in sorted(by_arm.items()):
                     m = measure(ds)
+                    arm_metrics[arm_id] = m
                     finding = self.arm_finding(arm_id, ds, m, check(m))
                     if len(ds) > 1:
                         finding += " Components: " + " ".join(
                             self.arm_finding(d["delivery_id"], [d], one, check(one))
                             for d in ds for one in [measure([d])])
                     findings.append(finding)
+                design = experiment_design(self.store, by_arm, rows, cutoff)
+                changes = ", ".join(design.differences)
+                if "CTA" in design.differences:
+                    ctas = [f"{key}: {', '.join(sorted({self.store.ads[d['ad_id']]['cta'] or 'no CTA' for d in ds}))}"
+                            for key, ds in sorted(by_arm.items())]
+                    findings.append("Catalog CTA by arm: " + "; ".join(ctas) + ".")
+                if len(design.differences) > 1:
+                    findings.append(f"The delivered arms changed {changes}. Compare the complete packages. "
+                                    "The design cannot isolate a single change.")
+                elif design.verified and design.randomized:
+                    findings.append(f"The randomized comparison isolates the {changes} change in the tested placement.")
+                else:
+                    findings.append("A single-factor causal effect is unverified for this comparison.")
+                if len(arm_metrics) == 2:
+                    left, right = arm_metrics.values()
+                    if left["primary"] is not None and right["primary"] is not None:
+                        findings.append(f"The second arm minus the first is {right['primary'] - left['primary']:+.4g} "
+                                        f"{right['unit']} on {request['objective']}.")
+                    if left["rate"] is not None and right["rate"] is not None:
+                        findings.append(f"The second arm minus the first is {right['rate'] - left['rate']:+.4g} "
+                                        f"percentage points on {request['secondary_metric']}.")
+                for ds in by_arm.values():
+                    for d in ds:
+                        if observation := observations.get(d["delivery_id"]):
+                            if observation.get("windows"):
+                                findings.append(f"{d['delivery_id']} playback "
+                                                f"{', '.join(map(window_label, observation['windows']))}: "
+                                                f"{observation['detail']}")
+                            elif observation["status"] == "unverified":
+                                findings.append(f"{d['delivery_id']}: {observation['detail']}")
                 cite(comparison_id, "Completed arm assignment and recorded comparison design.")
                 comparisons.append({"status": "analyzed", "comparison_id": comparison_id,
                                     "arms": sorted(by_arm),
-                                    "varied": list(dict.fromkeys(r["changed_element"] for r in rows)),
+                                    "varied": list(dict.fromkeys([*design.differences,
+                                                                 *(r["changed_element"] for r in rows)])),
                                     "held_fixed": list(dict.fromkeys(r["held_fixed"] for r in rows)),
-                                    "finding": " ".join(findings)})
+                                    "finding": " ".join(findings),
+                                    "design_differences": list(design.differences),
+                                    "arm_deliveries": {key: [d["delivery_id"] for d in ds] for key, ds in by_arm.items()}})
             return comparison_ids
 
         with self.nodes.node(analyze_comparisons, request["case_id"]) as node:
@@ -262,7 +354,12 @@ class Planner:
         observation = None
         with self.nodes.node(self.inspect, request["case_id"]) as node:
             if intent["creative"] and allocations:
-                observation = self.inspect(allocations[0], deliveries, request)
+                first = allocations[0]
+                known = next((observations[d["delivery_id"]] for d in deliveries
+                              if d["scope_id"] == first["scope"]["scope_id"]
+                              and d["ad_id"] == first["ad_variant_id"] and d["delivery_id"] in observations
+                              and observations[d["delivery_id"]]["status"] == "verified"), None)
+                observation = known or self.inspect(first, deliveries, request)
                 if observation:
                     cite(observation["source_id"], observation["detail"])
                 elif self.store.ads[allocations[0]["ad_variant_id"]]["media_path"]:
@@ -273,8 +370,9 @@ class Planner:
                 node.update(status="SKIPPED", detail="no_creative_request_or_funded_candidate")
         with self.nodes.node(self.creative, request["case_id"]) as node:
             if intent["creative"] and allocations:
-                creative = self.creative(allocations[0], observation, question)
-                if creative and not observation:
+                recommendation = self.creative(allocations[0], observation, question)
+                creative.extend(recommendation)
+                if recommendation and not observation:
                     ad_id = allocations[0]["ad_variant_id"]
                     cite(ad_id, "Ad catalog copy: " + self.store.ads[ad_id]["ad_copy"])
                 if not creative:
@@ -284,7 +382,14 @@ class Planner:
         test_pending = False
         with self.nodes.node(self.test, request["case_id"]) as node:
             if intent["test"] and allocations:
-                comparison, test_pending = self.test(request, allocations[0], remaining, observation)
+                target = next((a for a in allocations if re.search(
+                    r"\btest slot in\s+" + re.escape(scope_by_id[a["scope"]["scope_id"]]["region"] or "")
+                    + r"\b", question, re.I)), allocations[0])
+                comparison, test_pending = self.test(request, target, remaining, observation, self.store,
+                                                     scope_by_id[target["scope"]["scope_id"]], deliveries,
+                                                     intent.get("test_change"))
+                ad = self.store.ads[target["ad_variant_id"]]
+                cite(ad["ad_id"], f"Test control caption: {ad['ad_copy']}. CTA: {ad['cta']}.")
                 comparisons.append(comparison)
                 if test_pending:
                     node.update(status="REVIEW", detail="test_feasibility_unresolved")
@@ -305,10 +410,34 @@ class Planner:
             rationale += f"Retain ${remaining:g}. Rank qualifying placements by {request['objective']} under the applicable limits."
             if blocks:
                 rationale += " Excluded or deferred: " + blocks + "."
+            funded_ids = {a["ad_variant_id"] for a in allocations}
+            for comparison in comparisons:
+                if comparison["status"] != "analyzed":
+                    continue
+                arm_ads = {self.store.delivery[delivery_id]["ad_id"]
+                           for ds in comparison["arm_deliveries"].values() for delivery_id in ds}
+                selected = sorted(funded_ids & arm_ads)
+                comparison["finding"] += (" Rollout uses " + ", ".join(selected) + " from the comparison."
+                                          if selected else " Neither compared package receives rollout spend.")
+                if deferred := [c["ad_id"] for c in candidates if c["ad_id"] in arm_ads and
+                                any(reason.startswith("CREATIVE_") for reason in c["reasons"])]:
+                    comparison["finding"] += (" Creative restrictions prevent or defer rollout of "
+                                              + ", ".join(sorted(set(deferred))) + ".")
+            if peer_checks:
+                rationale += " " + " ".join(
+                    f"{peer['delivery_id']} is {'compatible' if peer['can_benchmark_performance'] else 'unsuitable'} "
+                    f"as a performance benchmark. Audience and placement "
+                    f"{'match' if peer['audience_compatible'] else 'are not demonstrably matched'}. "
+                    f"Peer outcome: {peer['peer_outcome_definition'] or 'unverified'}. "
+                    f"Client outcome: {peer['client_outcome']}. "
+                    f"Peer engagement: {peer['peer_engagement_definition'] or 'unverified'}. "
+                    f"Client engagement: {' '.join(filter(None, peer['client_engagement_definitions'])) or 'unverified'}."
+                    for peer in peer_checks)
             trace = {"case_id": request["case_id"], "brief": self.store.briefs.get(request["campaign_id"]),
                      "intent": intent, "candidate_checks": candidates, "comparison_ids": sorted(comparison_ids),
                      "business_constraints": constraints,
                      "creative_observation": observation, "test_feasibility_unresolved": test_pending,
+                     "creative_inspections": observations, "peer_checks": peer_checks,
                      "source_ids": list(citations)}
             return {"case_id": request["case_id"], "allocations_json": allocations,
                     "unallocated_budget_usd": remaining, "decision_metrics_json": decisions,
@@ -347,33 +476,67 @@ class Planner:
                     for s in self.store.segments.get((d["delivery_id"],), ())
                     if s["reported_on"] <= request["as_of"]]
         segment = max(segments, key=lambda s: s["cta_clicks"] or 0, default=None)
-        annotation = OBSERVATIONS.get(path)
-        if annotation and segment and segment["segment_start_ms"] == annotation["start_ms"]:
+        annotation = NOTES.get(path, {})
+        if segment and segment["segment_start_ms"] == annotation.get("start_ms"):
             return {**annotation, "source_id": segment["segment_report_id"]}
         if not self.model.configured:
             return None
         return self.inspect_model(path, segment and segment["segment_start_ms"],
                                   segment and segment["segment_end_ms"], request["question"])
 
+    def inspect_delivery(self, delivery, request):
+        ad = self.store.ads[delivery["ad_id"]]
+        path = ad["media_path"]
+        windows = playback_windows(self.store, delivery["delivery_id"], request["as_of"])
+        if not path:
+            return {"status": "verified", "detail": f"Catalog copy: {ad['ad_copy']}. CTA: {ad['cta']}.",
+                    "reference": ad["ad_copy"], "source_id": ad["ad_id"], "windows": []}
+        if windows and (review := reviewed_windows(self.dataset, path, windows)):
+            return {**review, "windows": windows, "source_id": path,
+                    "reference": ", ".join(map(window_label, windows))}
+        if path.lower().endswith(".mp4") and not windows:
+            detail = "Visual details unverified: no cutoff-eligible delivered playback window."
+        else:
+            inspected = [self.inspect_model(path, w["start_ms"], w["end_ms"], request["question"])
+                         for w in windows] if windows else [self.inspect_model(path, None, None, request["question"])]
+            if all(inspected):
+                return {"status": "verified", "windows": windows, "source_id": path,
+                        "detail": " ".join(item["detail"] for item in inspected),
+                        "reference": ", ".join(item["reference"] for item in inspected),
+                        "visible_text": [text for item in inspected for text in item["visible_text"]],
+                        "price_visible": True if any(item["price_visible"] for item in inspected) else None}
+            detail = "Visual details unverified: the delivered asset or representative frame evidence could not be checked."
+        return {"status": "unverified", "detail": detail, "windows": windows, "source_id": path}
+
     @lru_cache(maxsize=512)
     def inspect_model(self, path, start, end, question):
+        if not self.model.configured:
+            return None
         source = self.dataset / path
+        times = []
         try:
             if source.suffix.lower() == ".mp4":
                 if end is None:
                     return None
-                picture = frame(source, (start + end) / 2000)
-                reference = f"{start / 1000:g}–{end / 1000:g}s (midpoint frame)"
+                window = {"start_ms": start, "end_ms": end}
+                times = representative_times([window])
+                pictures = [frame(source, ms / 1000) for ms in times]
+                reference = f"{window_label(window)} (frames {', '.join(f'{ms / 1000:.3f}s' for ms in times)})"
             else:
-                picture = "data:image/jpeg;base64," + base64.b64encode(source.read_bytes()).decode()
+                pictures = ["data:image/jpeg;base64," + base64.b64encode(source.read_bytes()).decode()]
                 reference = "image"
         except (OSError, subprocess.SubprocessError):
             return None
-        result = self.model.ask("Describe one visible creative fact relevant to the question. "
-                                "Return detail as a string, or null if not visible. Question: " + question,
-                                [picture])
+        result = self.model.ask("Describe visible creative facts in every supplied frame. Give exact visible text "
+                                "and the timestamp of each relevant fact. Do not infer audio, unsampled frames, "
+                                "or eligibility. JSON: detail (string or null), visible_text (strings), "
+                                "price_visible (true only if you can read an actual price). "
+                                f"Frame timestamps in order (ms): {times}. Question: {question}", pictures)
         if result and isinstance(result.get("detail"), str):
-            return {"detail": result["detail"], "reference": reference, "source_id": path}
+            text = result.get("visible_text")
+            return {"detail": result["detail"], "reference": reference, "source_id": path,
+                    "visible_text": [value for value in text if isinstance(value, str)] if isinstance(text, list) else [],
+                    "price_visible": result.get("price_visible") is True}
         return None
 
     def creative(self, allocation, observation, question):
@@ -397,24 +560,5 @@ class Planner:
                  "Keep the observed element in the supported rollout."}]
 
     @staticmethod
-    def test(request, allocation, remaining, observation):
-        change = observation.get("proposed_change") if observation else None
-        proposal = {"status": "proposed", "comparison_id": None,
-                    "arms": ["current opening", "order-ahead shot first"] if change else
-                    ["current creative", "same creative with revised opening message"],
-                    "varied": ["opening scene" if change else "opening message"],
-                    "held_fixed": ["audience", "placement", "offer", "CTA", "destination", "arm spend"],
-                    "decision_rule": f"Switch after both arms settle if the variant improves "
-                    f"{request['objective']} and {request['secondary_metric']} remains "
-                    f"{request['secondary_operator']} {request['secondary_limit_pct']}%."}
-        question = request["question"]
-        price = re.search(r"\$([\d,.]+)(?:\s+of\s+\w+(?:\s+\w+){0,3})?(?:\s*-\s*|\s+)(?:per|(?:for\s+)?each)(?:\s*-\s*|\s+)arm",
-                          question, re.I)
-        fee = re.search(r"\$([\d,.]+)\s+(?:one-time|setup)\s+fee", question, re.I)
-        if price:
-            cost = 2 * float(price[1].replace(",", "")) + (float(fee[1].replace(",", "")) if fee else 0)
-            proposal.update(estimated_cost_usd=cost, available_for_test_usd=remaining,
-                            fits_budget=cost <= remaining)
-        unresolved = bool(re.search(r"test slot|fits? (?:the |its )?deadline|test results? by|test budget",
-                                    question, re.I))
-        return proposal, unresolved
+    def test(request, allocation, remaining, observation, source, scope, deliveries, interpreted_change=None):
+        return design_test(request, allocation, remaining, observation, source, scope, deliveries, interpreted_change)

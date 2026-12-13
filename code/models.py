@@ -148,7 +148,10 @@ def interpret(model, request, brief=""):
         "constraints": constraints,
     }
     proposal = model.ask(
-        "Return booleans test and creative and a constraints array. Extract explicit requirements only. "
+        "Return booleans test and creative and a constraints array. If the question requests a test, "
+        "also return test_change with source_text (exact request quote), variable (one creative factor), "
+        "and treatment (a short concrete change supported by the quote). Keep numerical estimates out of test_change. "
+        "Extract explicit requirements only. "
         "Every constraint needs kind and source_text, an exact supporting quotation from the question or brief. "
         "Supported kinds and fields: metric_limit (metric: dataset metric key, unit: count or percent, "
         "operator: <=, >= or =, limit); minimum_confirmed_outcomes (limit); maximum_allocations (limit); "
@@ -163,6 +166,11 @@ def interpret(model, request, brief=""):
         base["interpretation_mode"] = "model"
         for key in ("test", "creative"):
             base[key] = base[key] or proposal.get(key) is True
+        change = proposal.get("test_change")
+        if (isinstance(change, dict) and all(isinstance(change.get(key), str) and change[key].strip()
+                                             for key in ("source_text", "variable", "treatment"))
+                and change["source_text"] in question):
+            base["test_change"] = {key: change[key] for key in ("source_text", "variable", "treatment")}
         extracted = proposal.get("constraints")
         if isinstance(extracted, list):
             for raw in extracted:

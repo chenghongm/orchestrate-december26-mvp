@@ -25,6 +25,7 @@ from logging_config import UTCFormatter
 from main import FIELDS, load_local_env, run, select_requests
 from models import Model, interpret
 from node_trace import NodeTrace
+from semantic_fixtures import score as score_semantic_fixtures
 
 
 def csv_rows(path):
@@ -499,7 +500,94 @@ class WorkflowSmokeTests(unittest.TestCase):
         with patch.dict(self.store.arms, changed):
             verdict, detail = audit(request, compound, {}, self.store)
         self.assertEqual(verdict, "FAIL", detail)
-        self.assertIn("single-element causal attribution is unsupported", detail)
+        self.assertIn("does not support the stated causal factor", detail)
+
+    def test_creative_payloads_are_screened_before_targeted_rollout(self):
+        _, rows, directory = self.execute("creative-payloads", "marketing_requests.csv",
+                                          ("case_127", "case_41", "case_68", "case_121"))
+        cut, opening, peer, size = rows
+        traces = [json.loads(line) for line in (directory / "scored_traces.jsonl").read_text().splitlines()]
+        analyzed = [next(c for c in json.loads(r["comparisons_json"]) if c["status"] == "analyzed")
+                    for r in (cut, opening)]
+        self.assertEqual(json.loads(cut["allocations_json"])[0]["ad_variant_id"], "ad_196")
+        inspected = traces[0]["creative_inspections"]
+        for delivery_id, expected in (("delivery_2018", (1700, 5400)), ("delivery_2019", (7200, 11600))):
+            item = inspected[delivery_id]
+            window, = item["windows"]
+            self.assertEqual((window["start_ms"], window["end_ms"]), expected)
+            self.assertGreaterEqual(len(item["frame_ms"]), 3)
+            self.assertTrue(all(expected[0] <= timestamp < expected[1] for timestamp in item["frame_ms"]))
+        self.assertTrue(inspected["delivery_2019"]["price_visible"])
+        self.assertEqual(analyzed[0]["design_differences"], ["CTA", "video cut"])
+        self.assertIn("Learn More", analyzed[0]["finding"])
+        self.assertIn("Shop Now", analyzed[0]["finding"])
+        self.assertIn("cannot isolate", analyzed[0]["finding"])
+        self.assertEqual(analyzed[1]["design_differences"], ["opening caption"])
+        self.assertIn("randomized comparison isolates", analyzed[1]["finding"])
+        assessment, = traces[2]["peer_checks"]
+        self.assertEqual(assessment["delivery_id"], "delivery_1977")
+        self.assertTrue(assessment["audience_compatible"])
+        self.assertFalse(assessment["can_benchmark_performance"])
+        self.assertIn("All counted interactions", assessment["peer_engagement_definition"])
+        self.assertIn("Paid outbound clicks", assessment["client_engagement_definitions"][0])
+        self.assertTrue(any(ref["source_id"] == "delivery_1977" for ref in json.loads(peer["evidence_refs_json"])))
+        self.assertIn("participating stores", json.loads(peer["creative_recommendations_json"])[0]["reference"])
+        proposed = next(c for c in json.loads(size["comparisons_json"]) if c["status"] == "proposed")
+        self.assertEqual(proposed["varied"], ["timing of the size cue"])
+        self.assertIn("first caption line", proposed["arms"][1])
+        self.assertEqual((proposed["estimated_cost_usd"], proposed["available_for_test_usd"]), (60, 62))
+        self.assertTrue(proposed["fits_budget"])
+        self.assertFalse(proposed["timing"]["can_inform_current_decision"])
+
+    def test_each_causal_claim_is_checked_despite_disclaimers(self):
+        requests = {r["case_id"]: r for r in csv_rows(self.dataset / "marketing_requests.csv")}
+        model = Mock()
+        model.ask.return_value = None
+        model.configured = False
+        planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "causal-claims.jsonl"))
+        for case, added, expected in (
+            ("case_127", "The CTA and cut cannot be isolated. The video cut alone drove the lift.", "FAIL"),
+            ("case_127", "We cannot isolate the cut, but the cut independently caused the improvement.", "FAIL"),
+            ("case_127", "The CTA was held fixed.", "FAIL"),
+            ("case_127", "The cut may have influenced costs. We cannot isolate the CTA effect.", "PASS"),
+            ("case_41", "The CTA drove the lower cost.", "FAIL"),
+            ("case_41", "The opening caption caused the difference in this randomized comparison.", "PASS"),
+        ):
+            with self.subTest(case=case, added=added):
+                request = requests[case]
+                row, _ = planner.analyze(request, interpret(model, request))
+                comparison = next(item for item in row["comparisons_json"] if item["status"] == "analyzed")
+                comparison["finding"] += " " + added
+                verdict, detail = audit(request, row, {}, self.store)
+                self.assertEqual(verdict, expected, detail)
+        request = requests["case_127"]
+        row, _ = planner.analyze(request, interpret(model, request))
+        comparison = next(item for item in row["comparisons_json"] if item["status"] == "analyzed")
+        comparison["finding"] += " The video cut alone drove the improvement."
+        with patch.dict(self.store.segments, {("delivery_2018",): [], ("delivery_2019",): []}):
+            verdict, detail = audit(request, row, {}, self.store)
+        self.assertEqual(verdict, "REVIEW", detail)
+        self.assertIn("Cannot verify the experimental design", detail)
+
+    def test_offline_semantic_equivalence_against_independent_contract(self):
+        scores = score_semantic_fixtures()
+        self.assertEqual([row["matched_numeric_rules"] for row in scores], [2, 2, 2, 0])
+        self.assertTrue(all(row["approval_unresolved"] for row in scores))
+
+    def test_video_model_fallback_samples_representative_frames_inside_the_cut(self):
+        model = Mock()
+        model.configured = True
+        model.ask.return_value = {"detail": "Text is visible on the sampled frames.",
+                                  "visible_text": ["A visible line"], "price_visible": False}
+        planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "frame-sampling.jsonl"))
+        with patch("agent.frame", return_value="data:image/jpeg;base64,fixture") as read_frame:
+            observation = planner.inspect_model("fixture.mp4", 7200, 11600, "Inspect the delivered window.")
+        times = [args.args[1] for args in read_frame.call_args_list]
+        self.assertEqual(len(times), 5)
+        self.assertEqual(times, sorted(set(times)))
+        self.assertTrue(all(7.2 < time < 11.6 for time in times))
+        self.assertEqual(len(model.ask.call_args.args[1]), 5)
+        self.assertIn("7.200–11.600s", observation["reference"])
 
     def test_http_429_retries_are_bounded_without_network(self):
         with patch.dict(os.environ, {
