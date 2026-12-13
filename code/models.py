@@ -7,6 +7,7 @@ import random
 import re
 import subprocess
 import time
+from http.client import HTTPException
 from threading import BoundedSemaphore, Lock, local
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -136,7 +137,9 @@ class Model:
                     retry_after = error.headers.get("Retry-After", "")
                     if retry_after.isdigit():
                         wait = int(retry_after)
-                except (URLError, TimeoutError, ValueError):
+                # URLError and TimeoutError are OSErrors too; a reset or truncated response surfaces
+                # as ConnectionError or HTTPException while the body is read.
+                except (OSError, HTTPException, ValueError):
                     category = "transport_or_response"
                 if attempt < 2 and wait <= 10:
                     LOGGER.warning("Model API attempt failed: reason=%s attempt=%d/3; retrying in %.1fs.",

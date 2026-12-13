@@ -9,7 +9,7 @@ from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 
-from constraints import booking_economics, net_value
+from constraints import booking_economics, net_value, restriction_matches
 from creative_evidence import (NOTES, SIGN_OFF, approval, playback_windows, representative_times, reviewed_windows,
                                signed_requirements, window_label)
 from evidence import latest
@@ -193,7 +193,7 @@ class Planner:
                     elif kind == "allocation_restriction":
                         dimension = rule["dimension"]
                         actual = ad_id if dimension == "ad_id" else scope.get(dimension)
-                        matches = str(actual).casefold() in {value.casefold() for value in rule["values"]}
+                        matches = restriction_matches(dimension, actual, rule["values"])
                         if actual is None or matches != (rule["mode"] == "allow"):
                             reasons.append("ALLOCATION_RESTRICTION")
                         continue
@@ -584,19 +584,40 @@ class Planner:
         facts += [f"Catalog copy: {ad['ad_copy']}", f"CTA: {ad['cta']}"]
         answer = self.model.ask(
             "Decide whether the delivered creative meets each signed placement requirement, using only the "
-            "recorded observations and copy. Return JSON with status (passes, fails or unverified), evidence "
-            "(exact quotes copied from the observations or copy) and reason. Use unverified when the observations "
+            "recorded observations and copy. Return JSON with status (passes, fails or unverified) for all the "
+            "requirements together, evidence (exact quotes copied from the observations or copy) and reason; you may "
+            "add a requirements list with the same fields per requirement. Use unverified when the observations "
             "do not show enough to decide.\nRequirements: " + json.dumps(terms or requirements, ensure_ascii=False)
             + "\nObservations and copy: " + json.dumps(facts, ensure_ascii=False))
-        if not answer or answer.get("status") not in ("passes", "fails", "unverified"):
+        if not isinstance(answer, dict):
             return None
         normalized = " ".join(" ".join(facts).split()).casefold()
-        quotes = [q for q in answer.get("evidence", []) if isinstance(q, str) and q.strip()] \
-            if isinstance(answer.get("evidence"), list) else []
-        grounded = [q for q in quotes if " ".join(q.split()).casefold() in normalized]
-        status = answer["status"] if grounded and len(grounded) == len(quotes) else "unverified"
-        return {"status": status, "evidence": grounded, "method": "model judgement of recorded observations",
-                "reason": answer.get("reason") if isinstance(answer.get("reason"), str) else None}
+
+        def grounded_status(item):
+            """The item's status if every quote it gives is found in the record, else unverified."""
+            status = str(item.get("status", "")).strip().lower() if isinstance(item, dict) else ""
+            quotes = item.get("evidence") if isinstance(item, dict) else None
+            quotes = [q for q in quotes if isinstance(q, str) and q.strip()] if isinstance(quotes, list) else []
+            found = [q for q in quotes if " ".join(q.split()).casefold() in normalized]
+            if status not in ("passes", "fails", "unverified"):
+                return None, found
+            return (status if quotes and len(found) == len(quotes) else "unverified"), found
+
+        # The model may answer overall, per requirement, or both: a grounded failure fails the set, and the set
+        # passes only when every part it answered passes on grounded quotes.
+        items = [item for item in answer.get("requirements", []) if isinstance(item, dict)] \
+            if isinstance(answer.get("requirements"), list) else []
+        parts = [grounded_status(item) for item in items + ([answer] if "status" in answer else [])]
+        parts = [(status, found) for status, found in parts if status]
+        if not parts:
+            return None
+        statuses = {status for status, _ in parts}
+        status = "fails" if "fails" in statuses else "passes" if statuses == {"passes"} else "unverified"
+        evidence = list(dict.fromkeys(q for _, found in parts for q in found))
+        reason = answer.get("reason") if isinstance(answer.get("reason"), str) else "; ".join(
+            item["reason"] for item in items if isinstance(item.get("reason"), str)) or None
+        return {"status": status, "evidence": evidence, "method": "model judgement of recorded observations",
+                "reason": reason}
 
     def language_findings(self, by_arm):
         """Compare each arm's copy language with its audience language setting."""

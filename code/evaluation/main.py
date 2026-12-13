@@ -136,6 +136,17 @@ class Candidate:
         return any(reason.startswith(EVIDENCE_GAPS) for reason in self.unknown)
 
 
+def named_by(dimension, actual, values):
+    """A request value names a dataset value when they agree ignoring case and separators; a platform name
+    ("LinkedIn") also names that platform's placements (linkedin_feed)."""
+    key = re.sub(r"[^0-9a-z]+", "_", str(actual).casefold()).strip("_")
+    for value in values:
+        wanted = re.sub(r"[^0-9a-z]+", "_", value.casefold()).strip("_")
+        if key == wanted or (dimension == "channel" and key.startswith(wanted + "_")):
+            return True
+    return False
+
+
 def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reservation, allow_ineligible=False,
                        creative_verdicts=None):
     cutoff = request["as_of"]
@@ -251,7 +262,7 @@ def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reserva
             actual = ad_id if rule["dimension"] == "ad_id" else scope.get(rule["dimension"])
             if actual is None:
                 c.unknown.append(f"unknown {rule['dimension']} for allocation restriction")
-            elif (str(actual).casefold() in {v.casefold() for v in rule["values"]}) != (rule["mode"] == "allow"):
+            elif named_by(rule["dimension"], actual, rule["values"]) != (rule["mode"] == "allow"):
                 c.blockers.append(f"{rule['dimension']} violates a request allocation restriction")
 
     if c.count is not None and c.spend > 0:

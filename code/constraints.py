@@ -78,6 +78,15 @@ def canonical_constraint(item):
     return result
 
 
+def restriction_matches(dimension, actual, values):
+    """Whether a dataset value is named by a request value: exact after normalizing case and separators, and for
+    channels a platform name also names its placements ("LinkedIn" -> linkedin_feed)."""
+    def norm(text):
+        return re.sub(r"[^0-9a-z]+", "_", str(text).casefold()).strip("_")
+    actual = norm(actual)
+    return any(actual == norm(v) or (dimension == "channel" and actual.startswith(norm(v) + "_")) for v in values)
+
+
 def booking_economics(request, constraints, ad_id, limits):
     """Return the applicable per-outcome terms and their provenance."""
     reservation = any(rule["kind"] == "full_budget_reservation" for rule in constraints)

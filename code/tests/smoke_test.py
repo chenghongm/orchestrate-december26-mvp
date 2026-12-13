@@ -609,6 +609,19 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertEqual(sleep.call_count, 2)
         self.assertEqual(model.errors, [{"category": "http_429", "attempts": 3}])
 
+    def test_connection_resets_are_retried_inside_the_model_call(self):
+        from http.client import RemoteDisconnected
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "offline-test-placeholder", "ORCHESTRATE_MODEL": "mock-model",
+                                     "OPENAI_BASE_URL": "https://example.invalid/v1"}):
+            model = Model()
+        for error in (ConnectionResetError(54, "Connection reset by peer"), RemoteDisconnected("closed")):
+            model.errors.clear()
+            with patch("models.urlopen", side_effect=error) as transport, patch("models.time.sleep"):
+                with self.subTest(error=type(error).__name__), self.assertLogs("models", level="WARNING"):
+                    self.assertIsNone(model.ask("Mocked reset"))  # handled, not raised into the case
+                    self.assertEqual(transport.call_count, 3)
+                    self.assertEqual(model.errors, [{"category": "transport_or_response", "attempts": 3}])
+
     def test_log_timestamp_is_utc(self):
         formatter = UTCFormatter("%(asctime)s.%(msecs)03dZ %(levelname)s %(message)s",
                                  datefmt="%Y-%m-%dT%H:%M:%S")

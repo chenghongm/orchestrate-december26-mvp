@@ -52,11 +52,26 @@ def judge(model, requirements, observations, ad):
         "unverified; quotes lists the exact passages from the record that decide it; reason is one sentence. "
         "Choose unverified when the record is silent or ambiguous.\nCondition: "
         + json.dumps(sentences, ensure_ascii=False) + "\nInspection record: " + json.dumps(record, ensure_ascii=False))
-    if not isinstance(answer, dict) or answer.get("status") not in ("passes", "fails", "unverified"):
-        return {"status": "unverified", "quotes": [], "reason": "No usable model judgement."}
     text = " ".join(" ".join(record).split()).casefold()
-    quotes = [q for q in answer.get("quotes", []) if isinstance(q, str) and q.strip()] \
-        if isinstance(answer.get("quotes"), list) else []
-    grounded = bool(quotes) and all(" ".join(q.split()).casefold() in text for q in quotes)
-    return {"status": answer["status"] if grounded else "unverified", "quotes": quotes,
+
+    def verdict(item):
+        status = str(item.get("status", "")).strip().lower()
+        quotes = item.get("quotes", item.get("evidence"))
+        quotes = [q for q in quotes if isinstance(q, str) and q.strip()] if isinstance(quotes, list) else []
+        if status not in ("passes", "fails", "unverified"):
+            return None, quotes
+        grounded = bool(quotes) and all(" ".join(q.split()).casefold() in text for q in quotes)
+        return (status if grounded else "unverified"), quotes
+
+    if not isinstance(answer, dict):
+        return {"status": "unverified", "quotes": [], "reason": "No usable model judgement."}
+    # Accept an overall verdict, per-condition verdicts, or both; any grounded failure fails.
+    items = [i for i in answer.get("conditions", answer.get("requirements", [])) if isinstance(i, dict)] \
+        if isinstance(answer.get("conditions", answer.get("requirements")), list) else []
+    parts = [p for p in (verdict(i) for i in items + ([answer] if "status" in answer else [])) if p[0]]
+    if not parts:
+        return {"status": "unverified", "quotes": [], "reason": "No usable model judgement."}
+    statuses = {status for status, _ in parts}
+    return {"status": "fails" if "fails" in statuses else "passes" if statuses == {"passes"} else "unverified",
+            "quotes": list(dict.fromkeys(q for _, quotes in parts for q in quotes)),
             "reason": answer.get("reason") if isinstance(answer.get("reason"), str) else None}
