@@ -12,7 +12,7 @@ CODE_DIR = Path(__file__).resolve().parent
 # saved results; tests check that each list covers every project module its entry points import.
 PLANNER_FILES = ("agent.py", "checkpoint.py", "constraints.py", "creative_evidence.py", "evidence.py", "experiment_design.py",
                  "language.py", "models.py", "planning_context.py", "observations.json")
-EXTRACTION_FILES = ("evaluation/extraction.py", "evaluation/creative_check.py", "constraints.py",
+EXTRACTION_FILES = ("evaluation/extraction.py", "evaluation/creative_check.py", "checkpoint.py", "constraints.py",
                     "creative_evidence.py", "evidence.py", "models.py", "observations.json")
 
 
@@ -91,15 +91,21 @@ class ResponseCache:
 
     Concurrent askers of one key wait for a single call (single-flight). Only answers that `accept` approves
     are kept, in memory and, with a path, in an append-only JSONL file that later runs in the same evaluation
-    directory reuse. A failed or rejected answer goes only to the callers already waiting for it; the next
-    caller asks again.
+    directory reuse. A failed or rejected answer goes to the callers already waiting for it; a later caller
+    starts one new shared attempt, up to max_rounds attempts per key in a run.
     """
 
-    def __init__(self, path=None):
+    # Shared attempts per key in one run. Each attempt is one model call with its own transport retries; after
+    # this many failed attempts the key is answered with a failure without another call.
+    MAX_ROUNDS = 2
+
+    def __init__(self, path=None, max_rounds=MAX_ROUNDS):
         self.path = Path(path) if path else None
         self.lock = Lock()
-        self.entries, self.pending = {}, {}
-        self.calls = self.hits = 0
+        self.entries, self.pending, self.failed = {}, {}, {}
+        self.max_rounds = max_rounds
+        self.calls = self.hits = self.shared_failures = self.exhausted = 0
+        self.by_stage = {}
         if self.path and self.path.is_file():
             with self.path.open(encoding="utf-8") as file:
                 for line in file:
@@ -113,7 +119,14 @@ class ResponseCache:
     def key(payload):
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
-    def get(self, key, ask, accept=lambda answer: True):
+    def count(self, stage, name):
+        """Per-stage counters for the usage report (called with the lock held)."""
+        totals = self.by_stage.setdefault(stage or "unlabelled", {"calls": 0, "hits": 0, "shared_failures": 0,
+                                                                   "exhausted": 0})
+        totals[name] += 1
+        setattr(self, name, getattr(self, name) + 1)
+
+    def get(self, key, ask, accept=lambda answer: True, stage=None):
         """The saved answer for key, or the answer of the one call made for it. Callers that arrive while that
         call is in flight get its answer, even a failed or rejected one: its retries are already spent, and
         repeating them one waiter after another only adds latency. Only accepted answers are saved."""
@@ -121,25 +134,29 @@ class ResponseCache:
         from threading import Event
         with self.lock:
             if key in self.entries:
-                self.hits += 1
+                self.count(stage, "hits")
                 return copy.deepcopy(self.entries[key])
             flight = self.pending.get(key)
+            if flight is None and self.failed.get(key, 0) >= self.max_rounds:
+                self.count(stage, "exhausted")
+                return None
             if flight is None:
-                flight = self.pending[key] = {"done": Event(), "answer": None}
+                flight = self.pending[key] = {"done": Event(), "answer": None, "accepted": False}
                 owner = True
             else:
                 owner = False
         if not owner:
             flight["done"].wait()
             with self.lock:
-                self.hits += 1
+                self.count(stage, "hits" if flight["accepted"] else "shared_failures")
             return copy.deepcopy(flight["answer"])
         answer = None
         try:
             with self.lock:
-                self.calls += 1
+                self.count(stage, "calls")
             answer = ask()
             if isinstance(answer, dict) and accept(answer):
+                flight["accepted"] = True
                 with self.lock:
                     self.entries[key] = copy.deepcopy(answer)
                     if self.path:
@@ -150,6 +167,8 @@ class ResponseCache:
         finally:
             with self.lock:
                 flight["answer"] = copy.deepcopy(answer)
+                if not flight["accepted"]:
+                    self.failed[key] = self.failed.get(key, 0) + 1
                 self.pending.pop(key)
             flight["done"].set()
 

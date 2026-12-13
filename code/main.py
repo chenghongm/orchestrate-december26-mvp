@@ -121,9 +121,9 @@ def ledger_totals(ledger):
 
 
 def stage_totals(ledger, run_id):
-    """This run's ledger lines grouped by the stage label each call carried."""
+    """This run's ledger lines grouped by the stage label each call carried, with slot-wait and HTTP times."""
     stages = defaultdict(lambda: {"calls": 0, "failed": 0, "input_tokens": 0, "output_tokens": 0,
-                                  "reasoning_tokens": 0, "cached_input_tokens": 0})
+                                  "reasoning_tokens": 0, "cached_input_tokens": 0, "wait_ms": [], "http_ms": []})
     if ledger is None or not ledger.is_file():
         return {}
     with ledger.open(encoding="utf-8") as file:
@@ -135,6 +135,9 @@ def stage_totals(ledger, run_id):
             if not isinstance(entry, dict) or entry.get("run") != run_id:
                 continue
             totals = stages[entry.get("stage") or "unlabelled"]
+            for key in ("wait_ms", "http_ms"):
+                if isinstance(entry.get(key), (int, float)):
+                    totals[key].append(entry[key])
             if entry.get("failed"):
                 totals["failed"] += 1
                 continue
@@ -144,7 +147,16 @@ def stage_totals(ledger, run_id):
     return dict(stages)
 
 
-def usage_report(path, model, count, reused=None, ledger=None):
+def seconds(values, quantile=None):
+    if not values:
+        return "n/a"
+    ordered = sorted(values)
+    value = (sum(ordered) / len(ordered) if quantile is None
+             else ordered[min(len(ordered) - 1, int(quantile * len(ordered)))])
+    return f"{value / 1000:.1f}"
+
+
+def usage_report(path, model, count, reused=None, ledger=None, caches=()):
     reused = reused or {"calls": 0, "input_tokens": 0, "output_tokens": 0, "results": 0, "unrecorded": 0}
     now_in = sum(x.get("prompt_tokens", 0) for x in model.usage)
     now_out = sum(x.get("completion_tokens", 0) for x in model.usage)
@@ -196,17 +208,33 @@ def usage_report(path, model, count, reused=None, ledger=None):
                    f"work: {recorded['calls']} completed calls, {recorded['failed']} failed calls, "
                    f"{recorded['input_tokens']} input + {recorded['output_tokens']} output tokens{spent}. "
                    f"Source: {ledger.name} (one line per call; --fresh does not clear it).\n")
-    if stages := stage_totals(ledger, getattr(model, "run_id", None)):
+    stages = stage_totals(ledger, getattr(model, "run_id", None))
+    shared = defaultdict(lambda: {"hits": 0, "shared_failures": 0, "exhausted": 0})
+    for cache in caches:
+        for name, counts in getattr(cache, "by_stage", {}).items():
+            for key in shared[name]:
+                shared[name][key] += counts.get(key, 0)
+    if stages or shared:
+        empty = {"calls": 0, "failed": 0, "input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
+                 "cached_input_tokens": 0, "wait_ms": [], "http_ms": []}
         rows = "".join(
-            f"| {name} | {t['calls']} | {t['failed']} | {t['input_tokens']} | {t['output_tokens']} | "
-            f"{t['reasoning_tokens']} | {t['cached_input_tokens']} | "
+            f"| {name} | {t['calls']} | {t['failed']} | {shared[name]['hits']} | "
+            f"{shared[name]['shared_failures'] + shared[name]['exhausted']} | {t['input_tokens']} | "
+            f"{t['output_tokens']} | {t['reasoning_tokens']} | {t['cached_input_tokens']} | "
+            f"{seconds(t['wait_ms'])} / {seconds(t['wait_ms'], 0.9)} | {seconds(t['http_ms'])} / "
+            f"{seconds(t['http_ms'], 0.9)} | "
             + (f"${cost(t['input_tokens'], t['output_tokens']):.6f}" if priced else "n/a") + " |\n"
-            for name, t in sorted(stages.items(), key=lambda item: -item[1]["output_tokens"]))
+            for name, t in sorted(((n, stages.get(n, empty)) for n in {*stages, *shared}),
+                                  key=lambda item: (-item[1]["output_tokens"], item[0])))
         history += ("\n## This process's calls by stage\n\n"
-                    "| Stage | Calls | Failed | Input tokens | Output tokens | Reasoning tokens | Cached input | Cost |\n"
-                    "|---|---:|---:|---:|---:|---:|---:|---:|\n" + rows +
-                    "\nReasoning and cached-input tokens are shown as the API reports them (0 when it does not); "
-                    "reasoning tokens are already part of the output tokens.\n")
+                    "| Stage | Calls | Failed | Cache hits | Failures shared or not retried | Input tokens | "
+                    "Output tokens | Reasoning tokens | Cached input | Slot wait s (mean / p90) | "
+                    "HTTP s (mean / p90) | Cost |\n"
+                    "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n" + rows +
+                    "\nCache hits are answers reused from an identical earlier or in-flight request instead of a new "
+                    "call. Slot wait is the time a call queued for a concurrency slot; HTTP time includes retried "
+                    "attempts. Reasoning and cached-input tokens are shown as the API reports them (0 when it does "
+                    "not); reasoning tokens are already part of the output tokens.\n")
     path.write_text(
         f"# Usage report\n\nRequests: {count}\n\n{provider}"
         f"API availability: {availability}\n\n{breakdown}"
@@ -481,7 +509,8 @@ def run_workflow(dataset, requests_path, output_path, evaluation_dir, workers, c
             node["detail"] = ",".join(f"{status}:{total}" for status, total in sorted(verdicts.items()))
         with nodes.node(usage_report):
             usage_report(evaluation_dir / "usage_report.md", model, len(rows),
-                         reused_usage(saved, traces, extraction_usage), model.ledger)
+                         reused_usage(saved, traces, extraction_usage), model.ledger,
+                         (planner.response_cache, evaluation.cache.cache))
     except BaseException:
         evaluation.close()  # do not leave evaluator threads running after a failed run
         raise

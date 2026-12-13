@@ -18,6 +18,7 @@ if __package__ in (None, ""):
 
 from constraints import booking_economics
 from creative_evidence import approval, cap_for_review, playback_windows, reviewed_windows, signed_requirements
+from evaluation.asks import check_answered_asks
 from evaluation.comparisons import check_comparisons
 from evaluation.creative_check import creative_verdicts, current_limits, inspection_digest
 from evaluation.extraction import (BLOCK_RESTATEMENT, SENTENCES, Extraction, SemanticCache, diagnostics, extract,
@@ -483,7 +484,8 @@ def audit(request, row, trace, source, extraction=None, diagnostics=None):
     if trace.get("test_feasibility_unresolved"):
         review.append("Check unresolved requested test pricing, timing, or capacity.")
     question = request["question"]
-    check_answered_asks(question, row, review)
+    check_answered_asks(request, row, source, list(peer_extracts(source, request)), named_by,
+                        bool(extraction.test_conditions), failures, review)
     if re.search(r"\b(?:draft|write|create) (?:an? |the )?(?:new )?(?:creative brief|ad copy|headline)\b",
                  question, re.I) and not row["creative_recommendations_json"]:
         review.append("Check the requested creative deliverable.")
@@ -694,30 +696,6 @@ def check_test_conditions(extraction, candidates, row, failures, review, eligibl
             message = (f"{unreadable} proposed test(s) name no readable base ad, so they cannot be matched to the "
                        f"request's condition on {ad_id}.")
             (failures if not met else review).append(message)
-
-
-TEST_ASK = re.compile(r"\b(?:propose|design|recommend|plan|suggest)\s+(?:an?\s+|the\s+|one\s+|any\s+)?"
-                      r"(?:(?:controlled|follow.up|new|next|single|A/B)\s+)*test\b|\bhow would you test\b", re.I)
-CREDIT_ASK = re.compile(r"\b(?:deck|team|report|agency|dashboard|client)\s+credits?\s+(?:one|a single|the)\s+"
-                        r"(?:new\s+)?(?:creative|caption|opening|edit|version|ad)\b|\bcan we credit\b", re.I)
-CREDIT_ANSWER = re.compile(r"\bcredit\w*\b[^.]*\b(?:unverified|unsupported|not (?:supported|established|verified|"
-                           r"isolated)|cannot|no completed)\b", re.I)
-
-
-def check_answered_asks(question, row, review):
-    """Each test or credit-claim ask in the request is answered, or declined with a stated reason."""
-    comparisons = [c for c in row["comparisons_json"] if isinstance(c, dict)] \
-        if isinstance(row.get("comparisons_json"), list) else []
-    if TEST_ASK.search(question) and not any(c.get("status") == "proposed" for c in comparisons):
-        declined = [c for c in comparisons if c.get("status") == "not_proposed"
-                    and isinstance(c.get("reason"), str) and c["reason"].strip()]
-        # Declining is an answer when a request condition rules the test out, or when nothing is funded, so no
-        # rollout-ready creative exists to serve as the control.
-        if not any(c.get("condition") or not row["allocations_json"] for c in declined):
-            review.append("The request asks for a follow-up test, but none is proposed or declined with a reason.")
-    if CREDIT_ASK.search(question) and not any(c.get("status") == "analyzed" for c in comparisons) \
-            and not CREDIT_ANSWER.search(str(row.get("rationale", ""))):
-        review.append("The request's claim crediting one creative is not assessed against completed comparisons.")
 
 
 def ad_key(value):

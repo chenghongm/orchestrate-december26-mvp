@@ -19,7 +19,7 @@ from evidence import latest
 from experiment_design import experiment_design
 from language import copy_language, matches as language_matches
 from models import frame
-from planning_context import check_peer, design_test, peer_extracts, test_condition
+from planning_context import DELIVERIES, check_peer, design_test, peer_extracts, test_condition
 
 LOGGER = logging.getLogger(__name__)
 
@@ -241,7 +241,7 @@ class Planner:
         produce identical creative prompts), through the same cache as the vision answers."""
         key = ResponseCache.key({"model": str(self.model.name), "url": str(self.model.url), "prompt": prompt,
                                  "stage": stage})
-        return self.response_cache.get(key, lambda: self.model.ask(prompt, stage=stage))
+        return self.response_cache.get(key, lambda: self.model.ask(prompt, stage=stage), stage=stage)
 
     def analyze(self, request, intent, retrieved=None):
         scopes, deliveries = retrieved if retrieved is not None else self.store.case(request)
@@ -454,6 +454,20 @@ class Planner:
 
         with self.nodes.node(inspect_candidates, request["case_id"]):
             inspect_candidates()
+
+        # A client delivery the request names as its reference extract ("Use delivery_X as the reference extract")
+        # gets an explicit benchmark verdict, like a named peer.
+        reference_checks = []
+        peer_ids = {p["delivery_id"] for p in peer_extracts(self.store, request)}
+        for delivery_id in dict.fromkeys(d.lower() for d in DELIVERIES.findall(request["question"])):
+            delivery = self.store.delivery.get(delivery_id)
+            if delivery is None or delivery_id in peer_ids or delivery["delivery_date"] > cutoff \
+                    or self.store.ads[delivery["ad_id"]]["ad_source"] == "peer":
+                continue
+            reference_checks.append(self.reference_verdict(request, delivery, scope_by_id))
+            cite(delivery_id, f"Named reference extract: clicks {delivery['clicks']}, interactions "
+                              f"{delivery['interactions']}, spend ${delivery['spend_usd']}, delivered "
+                              f"{delivery['delivery_date']}.")
 
         peer_checks = []
         if peers := list(peer_extracts(self.store, request)):
@@ -758,6 +772,8 @@ class Planner:
                                               + ", ".join(sorted(set(deferred))) + ".")
             if CREDIT_CLAIM.search(question):
                 rationale += " " + credit_assessment(isolation, request["as_of"])
+            if reference_checks:
+                rationale += " " + " ".join(reference_checks)
             if peer_checks:
                 rationale += " " + " ".join(
                     f"{peer['delivery_id']} is {'compatible' if peer['can_benchmark_performance'] else 'unsuitable'} "
@@ -782,6 +798,27 @@ class Planner:
 
         with self.nodes.node(assemble_case_output, request["case_id"]):
             return assemble_case_output()
+
+    def reference_verdict(self, request, delivery, scope_by_id):
+        """Whether a named client delivery can benchmark this request: it needs an eligible scope and a settled
+        report of the request's outcome by the cutoff."""
+        cutoff, event = request["as_of"], request["success_event"]
+        scope = scope_by_id.get(delivery["scope_id"]) or self.store.scope_by_id.get(delivery["scope_id"], {})
+        history = self.store.outcomes.get((delivery["delivery_id"], event), ())
+        settled = [r for r in history if r["reported_on"] <= cutoff and r["count"] is not None
+                   and (not r["settles_on"] or r["settles_on"] <= cutoff)]
+        problems = []
+        if not scope.get("eligible"):
+            problems.append(f"it ran in {delivery['scope_id']} ({scope.get('region') or 'unknown region'}), "
+                            "which this request cannot fund")
+        if not settled:
+            problems.append(f"it has no settled {event} report by {cutoff}")
+        if problems:
+            counts = " and ".join(f"{delivery[k]} {k}" for k in ("clicks", "interactions") if delivery.get(k) is not None)
+            return (f"{delivery['delivery_id']} is unsuitable as a performance benchmark: " + ", and ".join(problems)
+                    + (f". Its {counts} are not qualifying outcomes." if counts else "."))
+        return (f"{delivery['delivery_id']} is compatible as a performance benchmark: it ran in an eligible scope "
+                f"({scope.get('region')}) with a settled {event} report by {cutoff}.")
 
     @staticmethod
     def rank(request, metric):
@@ -974,7 +1011,8 @@ class Planner:
                                  "pictures": [hashlib.sha256(p.encode()).hexdigest() for p in pictures]})
         result = self.response_cache.get(
             key, lambda: self.model.ask(prompt, list(pictures), stage="planner_vision"),
-            accept=lambda answer: screen_observation(answer, reference, path, times, images) is not None)
+            accept=lambda answer: screen_observation(answer, reference, path, times, images) is not None,
+            stage="planner_vision")
         return screen_observation(result, reference, path, times, images)
 
     def creative(self, allocation, observation, question, funded=True, reasons=(), peers=(), metrics=None,

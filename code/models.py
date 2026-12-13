@@ -8,7 +8,10 @@ import re
 import subprocess
 import time
 from http.client import HTTPException
-from threading import BoundedSemaphore, Lock, local
+import heapq
+import itertools
+from contextlib import contextmanager
+from threading import Condition, Lock, local
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -26,6 +29,41 @@ SYSTEM = (
 # call took about 23 seconds, so the wait grows with the number of pictures.
 TEXT_TIMEOUT = 18
 PICTURE_TIMEOUT = 6
+
+class PrioritySlots:
+    """A fixed number of concurrent model calls. A freed slot goes to the waiting call with the lowest priority
+    number, first come first served within a priority. The planner (priority 0) is on the critical path; the
+    evaluator's prefetched extractions (priority 1) take the slots the planner leaves idle."""
+
+    def __init__(self, count):
+        self.count = self.free = count
+        self.cond = Condition()
+        self.queue = []
+        self.order = itertools.count()
+
+    @contextmanager
+    def hold(self, priority=0):
+        ticket = (priority, next(self.order))
+        with self.cond:
+            heapq.heappush(self.queue, ticket)
+            while not (self.free > 0 and self.queue[0] == ticket):
+                self.cond.wait()
+            heapq.heappop(self.queue)
+            self.free -= 1
+        try:
+            yield
+        finally:
+            with self.cond:
+                self.free += 1
+                self.cond.notify_all()
+
+
+def stage_priority(stage):
+    """Planner stages first, unless ORCHESTRATE_STAGE_PRIORITY=off (plain first come, first served)."""
+    if os.getenv("ORCHESTRATE_STAGE_PRIORITY", "on").strip().lower() in ("off", "0", "false", "no"):
+        return 0
+    return 1 if (stage or "").startswith("evaluator") else 0
+
 
 class Model:
     def __init__(self):
@@ -59,7 +97,7 @@ class Model:
             count = 0
         if count < 1:
             raise ValueError(f"{name} must be a positive integer.")
-        return BoundedSemaphore(count)
+        return PrioritySlots(count)
 
     def progress(self):
         with self.lock:
@@ -70,7 +108,7 @@ class Model:
             return
         line = json.dumps({"run": self.run_id, "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                            "model": self.name, "stage": getattr(self.thread_state, "stage", None) or "unlabelled",
-                           **entry}) + "\n"
+                           **(getattr(self.thread_state, "timing", None) or {}), **entry}) + "\n"
         with self.lock:
             self.ledger.parent.mkdir(parents=True, exist_ok=True)
             with self.ledger.open("a", encoding="utf-8") as file:
@@ -102,10 +140,12 @@ class Model:
         if not self.configured:
             return None
         self.thread_state.stage = stage
+        self.thread_state.timing = {}
         try:
             return self._ask(prompt, pictures)
         finally:
             self.thread_state.stage = None
+            self.thread_state.timing = {}
 
     def _ask(self, prompt, pictures):
         content = [{"type": "text", "text": prompt}]
@@ -137,7 +177,12 @@ class Model:
                        category, attempts)
 
     def _call(self, payload, slots, timeout=None):
-        with slots:
+        # Time waiting for a concurrency slot, and time spent in HTTP requests, both recorded in the ledger.
+        timing = {"wait_ms": 0, "http_ms": 0, "http_attempts": 0}
+        self.thread_state.timing = timing
+        queued = time.monotonic()
+        with slots.hold(stage_priority(getattr(self.thread_state, "stage", None))):
+            timing["wait_ms"] = round((time.monotonic() - queued) * 1000)
             for attempt in range(3):
                 if self.disabled:
                     self._note_thread_error()
@@ -149,10 +194,13 @@ class Model:
                     with self.lock:
                         self.attempts += 1
                         self.in_flight += 1
+                    sent = time.monotonic()
                     try:
                         with urlopen(req, timeout=timeout or TEXT_TIMEOUT) as result:
                             response = json.load(result)
                     finally:
+                        timing["http_ms"] += round((time.monotonic() - sent) * 1000)
+                        timing["http_attempts"] += 1
                         with self.lock:
                             self.in_flight -= 1
                     usage = response.get("usage") or {}
@@ -205,7 +253,7 @@ def interpret(model, request, brief=""):
     base = {
         "question": question,
         "interpretation_mode": "rules",
-        "test": bool(re.search(r"\b(?:test(?!-mode\b|[\s-]+drives?\b)|experiment|both arms|(?:have|get|read) a (?:settled )?result by)\b",
+        "test": bool(re.search(r"\b(?:test(?!-mode\b|[\s-]+drives?\b)|experiment|both arms|(?:have|get|read) a (?:settled )?result by|clean comparison)\b",
                                   question, re.I)),
         "creative": bool(re.search(r"creative|open(?:er|ing)|shot|frame|image|video|copy|headline|creative brief|"
                                    r"\bnew still\b|\brender\b|\bartwork\b",

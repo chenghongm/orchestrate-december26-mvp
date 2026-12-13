@@ -1,12 +1,10 @@
 """Independent, quote-backed constraint extraction for the evaluator."""
-import copy
-import hashlib
 import json
 import re
-import threading
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
+from checkpoint import ResponseCache
 from constraints import DIMENSIONS, canonical_constraint, rule_constraints
 
 FIELDS = {*DIMENSIONS, "confirmed_outcomes", "proven_option"}
@@ -474,38 +472,21 @@ class SemanticCache:
     """One semantic extraction per distinct payload, shared by every case that sends it.
 
     The model call depends on the payload alone (question, brief, structured threshold, metric keys), so cases
-    that share a payload share its answer. Concurrent requests for one payload wait for the first instead of
-    asking again. Each caller receives its own copy; the per-case grounding that follows is unchanged.
+    that share a payload share its answer. It uses the planner's ResponseCache rules: concurrent requests wait for
+    one call and share its result, a failure included; a later request starts one new shared attempt, at most
+    ResponseCache.MAX_ROUNDS per payload. Each caller receives its own copy.
     """
 
     def __init__(self):
-        self.lock = threading.Lock()
-        self.entries = {}
-        self.calls = self.hits = 0
+        self.cache = ResponseCache()
+
+    calls = property(lambda self: self.cache.calls)
+    hits = property(lambda self: self.cache.hits)
+    shared_failures = property(lambda self: self.cache.shared_failures)
+    exhausted = property(lambda self: self.cache.exhausted)
 
     def get(self, payload, ask):
-        key = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        with self.lock:
-            entry = self.entries.get(key)
-            owner = entry is None
-            if owner:
-                entry = self.entries[key] = {"done": threading.Event(), "value": None}
-                self.calls += 1
-            else:
-                self.hits += 1
-        if owner:
-            try:
-                entry["value"] = ask()
-            finally:
-                entry["done"].set()
-                if entry["value"] is None:  # a failed call is not shared; the next case asks again
-                    with self.lock:
-                        self.entries.pop(key, None)
-        else:
-            entry["done"].wait()
-            if entry["value"] is None:  # the shared call failed: ask for this case on its own
-                return ask()
-        return copy.deepcopy(entry["value"])
+        return self.cache.get(ResponseCache.key(payload), ask, stage="evaluator_extraction")
 
 
 def semantic_extract(model, request, brief, metrics, cache=None):

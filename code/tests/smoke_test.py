@@ -25,6 +25,7 @@ from evaluation.main import audit, extract_case, report
 from evaluation.extraction import extract
 from logging_config import UTCFormatter
 from main import FIELDS, load_local_env, run, select_requests
+from planning_context import peer_extracts
 from models import Model, interpret
 from node_trace import NodeTrace
 from semantic_fixtures import score as score_semantic_fixtures
@@ -807,6 +808,34 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertTrue(any("cases=0/1" in line and "interpretations=0/1" in line for line in logs.output))
         self.assertTrue(any("Cases processed: 1/1." in line for line in logs.output))
 
+    def test_planner_calls_take_freed_slots_before_evaluator_calls(self):
+        import threading
+        from models import PrioritySlots, stage_priority
+        slots, order, started = PrioritySlots(1), [], []
+        release = threading.Event()
+
+        def call(name, priority):
+            started.append(name)
+            with slots.hold(priority):
+                order.append(name)
+                if name == "first":
+                    release.wait(2)
+        first = threading.Thread(target=call, args=("first", 0))
+        first.start()
+        time.sleep(0.05)
+        waiting = [threading.Thread(target=call, args=(name, priority)) for name, priority in
+                   (("evaluator-1", 1), ("evaluator-2", 1), ("planner", 0))]
+        for thread in waiting:
+            thread.start()
+            time.sleep(0.02)
+        release.set()
+        for thread in [first, *waiting]:
+            thread.join()
+        self.assertEqual(order, ["first", "planner", "evaluator-1", "evaluator-2"])
+        self.assertEqual((stage_priority("planner_vision"), stage_priority("evaluator_extraction")), (0, 1))
+        with patch.dict(os.environ, {"ORCHESTRATE_STAGE_PRIORITY": "off"}):
+            self.assertEqual(stage_priority("evaluator_extraction"), 0)
+
     def test_zero_model_concurrency_fails_fast(self):
         with patch.dict(os.environ, {"ORCHESTRATE_TEXT_CONCURRENCY": "0"}):
             with self.assertRaisesRegex(ValueError, "ORCHESTRATE_TEXT_CONCURRENCY must be a positive integer"):
@@ -1142,9 +1171,30 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertEqual(answers[1]["rules"], [])  # each caller gets its own copy
         cache.get({"question": "other"}, ask)
         self.assertEqual(len(calls), 2)  # a different payload is a different request
-        failing = SemanticCache()
-        self.assertIsNone(failing.get({"question": "q"}, lambda: None))
-        self.assertEqual(failing.get({"question": "q"}, lambda: {"rules": [1]}), {"rules": [1]})  # failures not shared
+        # A failed call is shared with the callers already waiting for it, so they do not retry one by one; a
+        # later caller starts one new shared attempt, and after two failed attempts the payload is not asked again.
+        failing, attempts, release = SemanticCache(), [], threading.Event()
+
+        def fail():
+            attempts.append(1)
+            release.wait(2)
+            return None
+        answers = []
+        threads = [threading.Thread(target=lambda: answers.append(failing.get({"question": "q"}, fail)))
+                   for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        time.sleep(0.05)
+        release.set()
+        for thread in threads:
+            thread.join()
+        self.assertEqual((answers, len(attempts), failing.shared_failures), ([None] * 4, 1, 3))
+        self.assertIsNone(failing.get({"question": "q"}, fail))  # the second and last shared attempt
+        self.assertIsNone(failing.get({"question": "q"}, lambda: {"rules": [1]}))
+        self.assertEqual((len(attempts), failing.exhausted), (2, 1))
+        recovering = SemanticCache()
+        self.assertIsNone(recovering.get({"question": "q"}, lambda: None))
+        self.assertEqual(recovering.get({"question": "q"}, lambda: {"rules": [1]}), {"rules": [1]})
         # Two cases of one request group send the same payload: the evaluator asks once.
         model = Mock(configured=True)
         model.ask.return_value = {"rules": [], "unresolved": []}
@@ -1220,6 +1270,78 @@ class WorkflowSmokeTests(unittest.TestCase):
         verdict, note = audit(request, overclaim, trace, self.store, extraction)
         self.assertEqual(verdict, "FAIL")
         self.assertIn("single-element causal attribution is unsupported", note)
+
+    def test_each_ask_is_answered_by_the_output_it_calls_for(self):
+        from evaluation.asks import check_answered_asks
+        from evaluation.main import named_by
+
+        def flags(request, row):
+            failures, review = [], []
+            check_answered_asks(request, row, self.store, list(peer_extracts(self.store, request)), named_by,
+                                False, failures, review)
+            return failures, review
+
+        def with_test(row, **change):
+            comparisons = [{**c, **change} if c["status"] == "proposed" else c for c in row["comparisons_json"]]
+            return {**row, "comparisons_json": comparisons}
+
+        # case_68 funds ad_92 and proposes one caption test on it.
+        request, row, _ = self.plan_offline("case_68")
+        asked = {**request, "question": request["question"] + " Propose one follow-up A/B test on the rollout-ready "
+                 "creative. Keep the currently approved cue, audience, placement, offer, destination, and CTA fixed "
+                 "wherever they are not the single proposed change."}
+        self.assertEqual(flags(asked, row), ([], []))
+        failures, _ = flags(asked, with_test(row, base_ad_variant_id="ad_93"))
+        self.assertIn("uses ad_93, which receives no rollout spend", failures[0])
+        failures, _ = flags(asked, with_test(row, varied=["opening caption wording", "background colour"]))
+        self.assertIn("asks for a single change, but the proposed test varies 2 elements", failures[0])
+        test = next(c for c in row["comparisons_json"] if c["status"] == "proposed")
+        _, review = flags(asked, with_test(row, held_fixed=[h for h in test["held_fixed"] if h != "CTA"]))
+        self.assertIn("does not state that CTA stay fixed", review[0])
+        # case_91: a text-only test in a US Eastern slot.
+        request, row, _ = self.plan_offline("case_91")
+        self.assertEqual(flags(request, row), ([], []))
+        failures, _ = flags(request, with_test(row, scope={"scope_id": "scope_314"}))
+        self.assertIn("test slot in US Eastern, but the proposed test uses US Pacific", failures[0])
+        failures, _ = flags(request, with_test(row, varied=["background image"]))
+        self.assertIn("asks for a text-only test", failures[0])
+        # "Dallas" names the Dallas–Fort Worth market.
+        request, row, _ = self.plan_offline("case_233")
+        self.assertEqual(flags(request, row)[0], [])
+        # case_275: a brief for one new still-image ad.
+        request, row, _ = self.plan_offline("case_275")
+        self.assertEqual(flags(request, row), ([], []))
+        recs = [{**r, "brief": {**r["brief"], "format": "video"}} if "brief" in r else r
+                for r in row["creative_recommendations_json"]]
+        failures, _ = flags(request, {**row, "creative_recommendations_json": recs})
+        self.assertIn("asks for a new still image, but the brief's format is 'video'", failures[0])
+        _, review = flags(request, {**row, "creative_recommendations_json": [r for r in recs if "brief" not in r]})
+        self.assertIn("asks for a new-creative brief, but none is published", review[0])
+        # case_188: what should stay must come from the current signed record.
+        request, row, _ = self.plan_offline("case_188")
+        self.assertEqual(flags(request, row), ([], []))
+        recs = [{**r, "brief": {**r["brief"], "must_keep": ["Keep the blue background."]}}
+                for r in row["creative_recommendations_json"]]
+        failures, _ = flags(request, {**row, "creative_recommendations_json": recs})
+        self.assertIn("must-keep terms are not in a current signed record", failures[0])
+        # case_46 names a past client delivery as its reference extract; it is judged as a benchmark.
+        request, row, _ = self.plan_offline("case_46")
+        self.assertIn("delivery_1963 is unsuitable as a performance benchmark: it ran in scope_1081", row["rationale"])
+        self.assertEqual(flags(request, row), ([], []))
+        failures, _ = flags(request, {**row, "rationale": row["rationale"].replace(
+            "delivery_1963 is unsuitable", "delivery_1963 is compatible")})
+        self.assertIn("delivery_1963 is called a compatible benchmark", failures[0])
+        _, review = flags(request, {**row, "rationale": row["rationale"].split(" delivery_1963 is")[0]})
+        self.assertIn("whether delivery_1963 is a usable benchmark", review[0])
+        # case_68: the peer idea quotes the peer's own copy.
+        request, row, _ = self.plan_offline("case_68")
+        recs = [{**r, "reference": "“Buy two, get one free.”"} if r.get("source_id") == "ad_95" else r
+                for r in row["creative_recommendations_json"]]
+        failures, _ = flags(request, {**row, "creative_recommendations_json": recs})
+        self.assertIn("peer detail quoted for the idea is not in the peer's catalog copy", failures[0])
+        _, review = flags(request, {**row, "creative_recommendations_json": [
+            r for r in recs if r.get("source_id") != "ad_95"]})
+        self.assertIn("no recommendation cites the peer", review[0])
 
     def test_disagreeing_creative_judgements_are_reviewed_not_failed(self):
         from evaluation.creative_check import planner_judgement
@@ -1517,6 +1639,9 @@ class WorkflowSmokeTests(unittest.TestCase):
             # Each line carries its stage, and the reasoning and cached-input tokens the API reported.
             self.assertEqual([e["stage"] for e in entries], ["planner_vision"] * 2 + ["evaluator_extraction"])
             self.assertEqual((entries[1]["reasoning_tokens"], entries[1]["cached_input_tokens"]), (4, 64))
+            # Slot wait and HTTP time are recorded with every call, including the failed one (three attempts).
+            self.assertTrue(all({"wait_ms", "http_ms", "http_attempts"} <= set(e) for e in entries))
+            self.assertEqual(entries[2]["http_attempts"], 3)
             path = self.work / "usage-ledger.md"
             usage_report(path, model, 1, None, ledger)
         text = path.read_text()
@@ -1525,8 +1650,8 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertIn("including interrupted and discarded work: 2 completed calls, 1 failed calls, "
                       "200 input + 20 output tokens, $0.000600", text)
         # Only this process's calls are broken down by stage.
-        self.assertIn("| planner_vision | 1 | 0 | 100 | 10 | 4 | 64 | $0.000300 |", text)
-        self.assertIn("| evaluator_extraction | 0 | 1 | 0 | 0 | 0 | 0 | $0.000000 |", text)
+        self.assertIn("| planner_vision | 1 | 0 | 0 | 0 | 100 | 10 | 4 | 64 | 0.0 / 0.0 | 0.0 / 0.0 | $0.000300 |", text)
+        self.assertIn("| evaluator_extraction | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |", text)
 
     CLAIMS = ("Arm B caused the improvement.", "The treatment reduced acquisition costs by 40%.")
 

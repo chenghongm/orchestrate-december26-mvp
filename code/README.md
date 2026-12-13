@@ -26,7 +26,8 @@ run_workflow
                          .checkpoint/vision.jsonl: vision answers keyed by prompt, pictures and model
   │
   ├─► [evaluator pools] Evaluation.prefetch: each request's extraction starts at once (identical
-  │       payloads share one call); each case is audited as soon as its published row is final
+  │       payloads share one call, at lower priority than planner calls for the shared API slots);
+  │       each case is audited as soon as its published row is final
   │
   ├─► [pool] interpret_group (once per group)
   │       rules: constraint regexes + test / creative intent
@@ -89,7 +90,8 @@ run_workflow
   4. Checkpoint          .checkpoint/cases.jsonl：请求、数据、规划代码和模型都没变的 case 直接复用；
                          .checkpoint/vision.jsonl：视觉回答，按提示词、图片和模型做键
   │
-  ├─► [评估器线程池] Evaluation.prefetch：每个请求的抽取立即开始（相同内容只调用一次）；
+  ├─► [评估器线程池] Evaluation.prefetch：每个请求的抽取立即开始（相同内容只调用一次，
+  │       与规划器共用 API 并发名额时优先级较低）；
   │       每个 case 的输出行一确定就立刻评估
   │
   ├─► [线程池] interpret_group（每组一次）
@@ -147,7 +149,8 @@ stdout 输出 JSON 摘要 + 节点耗时排行；更新 runs/latest-run.json；�
 | A case finished but one of its model calls failed | Written to the CSV, not checkpointed, planned again next run |
 | A case still fails after `--case-retries` | Placeholder row (no allocation, full budget retained), FAIL verdict, exit status 3 |
 | `--fresh` | Discard the checkpoint (plans, extractions and saved vision answers) and plan every case again |
-| The same asset and window inspected by several cases | One vision call: the prompt does not depend on the request, and concurrent cases wait for the call in flight. Only answers that pass frame screening are saved; a failed call's answer goes to the cases already waiting on it, and the next case tries again |
+| The same asset and window inspected by several cases | One vision call: the prompt does not depend on the request, and concurrent cases wait for the call in flight. Only answers that pass frame screening are saved |
+| A shared call fails (vision, creative text or the evaluator's extraction) | The cases already waiting get the failure at once instead of repeating the retries one after another. A later case starts one new shared attempt; after two failed attempts the request is answered as failed without another call |
 | Subset run | Uses a new directory each time; pass the same `--evaluation-dir` to resume it |
 
 Keep `.checkpoint/` out of `code.zip`. Evidence indexes stay in memory once built. The code part of the key is `PLANNER_FILES` / `EXTRACTION_FILES` in checkpoint.py; a test fails if either misses a module its entry points import.
@@ -158,7 +161,7 @@ usage_report.md has two scopes:
 |---|---|---|
 | Totals (Completed model calls … Estimated cost) | Results in this output: this process's calls, plus the usage recorded with each reused plan, shared interpretation (counted once) and extraction | Model calls in this process + `model_usage` saved with each checkpointed result |
 | All recorded calls in this evaluation directory | Every completed and failed call of every run, including work before an interruption and results later discarded | `.checkpoint/usage_ledger.jsonl`, one line per call; `--fresh` does not clear it |
-| This process's calls by stage | Calls, failures and tokens per stage (`planner_interpretation`, `planner_vision`, `planner_creative_judge`, `planner_creative_edit`, `planner_creative_brief`, `evaluator_extraction`, `evaluator_creative_judge`), with reasoning and cached-input tokens when the API reports them | The `stage` field of this run's ledger lines |
+| This process's calls by stage | Calls, failures, cache hits and tokens per stage (`planner_interpretation`, `planner_vision`, `planner_creative_judge`, `planner_creative_edit`, `planner_creative_brief`, `evaluator_extraction`, `evaluator_creative_judge`), with reasoning and cached-input tokens when the API reports them, slot wait and HTTP time (mean / p90) | The `stage`, `wait_ms`, `http_ms` and `http_attempts` fields of this run's ledger lines, and the shared caches' counters |
 
 ## Model configuration
 
@@ -166,7 +169,8 @@ usage_report.md has two scopes:
 |---|---|
 | `OPENAI_API_KEY`, `ORCHESTRATE_MODEL` | Enable the model; leave blank for Python rules only |
 | `OPENAI_BASE_URL` | Optional OpenAI-compatible endpoint |
-| `ORCHESTRATE_TEXT_CONCURRENCY`, `ORCHESTRATE_VISION_CONCURRENCY` | Concurrent text and image calls |
+| `ORCHESTRATE_TEXT_CONCURRENCY`, `ORCHESTRATE_VISION_CONCURRENCY` | Concurrent text and image calls, shared by the planner and the evaluator (defaults 4 and 2) |
+| `ORCHESTRATE_STAGE_PRIORITY` | `on` (default): a freed slot goes to a waiting planner call before an evaluator call; `off`: first come, first served |
 | `ORCHESTRATE_INPUT_USD_PER_MILLION`, `ORCHESTRATE_OUTPUT_USD_PER_MILLION` | Token prices for usage_report.md |
 
 - Install FFmpeg for MP4 frame inspection on image-capable endpoints.
@@ -207,8 +211,23 @@ Rules that are easy to get wrong:
 - A model judgement of creative counts only if every quote it relies on appears in the recorded observations or copy.
 - Frame observations are structured: the model returns typed elements per frame (`kind` from a fixed list, a short `description`, verbatim on-screen `text`), and the published description is built from those fields only. Descriptions with quotation marks, effects, causes, results or judgements, and any field that refers to the experiment itself (arms, treatment or control), are dropped; nothing is kept if no element survives. `price_visible` is true, false (no price in any frame) or unknown.
 - The vision prompt is the same for every request: it asks for at most 8 elements per frame, most prominent first, from a fixed list of creative elements, and carries no request wording, so one observation serves every case that inspects the same asset and window. Request-specific judgements are made later on the recorded observation.
-- A requested follow-up test ("propose", "suggest a controlled next test", "how would you test …") is answered with a proposal or declined as `not_proposed` with a reason. With nothing fundable there is no rollout-ready control, so the test is declined. The evaluator sends an unanswered test ask to REVIEW, and also a decline while a placement is funded that no request condition explains.
-- A request that credits one creative ("the latest deck credits one creative …") gets a "Credit claim:" sentence in the rationale. It says whether a completed comparison isolates one change; with none by the cutoff, the credit is unverified. The evaluator sends an unassessed claim to REVIEW and holds any comparison the sentence names to the same attribution rules as a finding.
+- Each ask is checked against the output it calls for (evaluation/asks.py). A missing answer goes to REVIEW; an answer that contradicts the ask or the records fails:
+
+  | Ask | Answered by | Fails when |
+  |---|---|---|
+  | "propose / suggest / design a … test", "how would you test …", "give a clean comparison if needed" | a `proposed` comparison, or `not_proposed` with a reason that a request condition or an unfunded plan explains ("if needed": only when a completed comparison changed more than one element) | — |
+  | "… test on the rollout-ready creative", "for the eligible edit" | the proposed test's base ad | it receives no rollout spend |
+  | "a single creative edit", "controlled next test", "clean … test" | the proposed test's `varied` | it names more or fewer than one element |
+  | "Keep the currently approved cue, audience, … fixed" | the proposed test's `held_fixed` | (REVIEW when a named factor is missing) |
+  | "Assess a separate test slot in Northeast" | the proposed test's scope | the scope is in another region ("Dallas" names Dallas–Fort Worth) |
+  | "a text-only A/B test" | the proposed test's `varied` | it names a visual element or no text element |
+  | "the deck credits one creative …" | a "Credit claim:" rationale sentence naming each completed comparison, or saying the credit is unverified when there is none | a named comparison is said to isolate a change its design does not |
+  | "a brief for one new still-image ad", "if design creates a new still" | a creative recommendation with a `brief` (format, headline, copy) | the format differs from the one asked for |
+  | "say what should stay" | the brief's `must_keep` | a term is not in a current signed record for the ad |
+  | "Use delivery_X as the reference extract", "usable benchmark", "Can we use Brand to set an engagement target" | citation of the delivery and a "delivery_X is compatible / unsuitable as a performance benchmark" sentence | "compatible" without a settled report of the client's outcome from a scope the request can use |
+  | "Suggest one idea from the peer creative and cite the detail" | a recommendation that cites the peer and quotes its detail | the quote is not in the peer's copy or its recorded observation |
+
+- A requested test with nothing fundable is declined as `not_proposed`: there is no rollout-ready control. A named client delivery (for example a past campaign in a scope the request cannot fund) gets a benchmark verdict from its scope eligibility and settled outcome reports.
 
 Standalone evaluator:
 
