@@ -36,6 +36,11 @@ def rule_constraints(text):
                    "values": [ad_or_scope], "source_text": sentence}
 
 
+# Numeric comparisons a request may state; the same set the evaluator accepts.
+COMPARISONS = {"<": lambda a, b: a < b, "<=": lambda a, b: a <= b, ">": lambda a, b: a > b,
+               ">=": lambda a, b: a >= b, "=": lambda a, b: a == b, "!=": lambda a, b: a != b}
+
+
 def canonical_constraint(item):
     if not isinstance(item, dict) or not isinstance(item.get("source_text"), str):
         return None
@@ -50,10 +55,17 @@ def canonical_constraint(item):
             metric, unit, operator = (item.get(key) for key in ("metric", "unit", "operator"))
             if not isinstance(metric, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", metric):
                 return None
-            if unit not in ("percent", "count") or operator not in ("<=", ">=", "="):
+            if unit not in ("percent", "count") or operator not in COMPARISONS:
                 return None
-            result.update(metric=metric, unit=unit, operator="<=" if unit == "count" and
-                          operator == "=" and limit == 0 else operator)
+            if unit == "count" and limit == int(limit):
+                # Whole counts: a strict bound is the next whole number inclusive, as the evaluator reads it.
+                if operator == ">":
+                    operator, limit = ">=", int(limit) + 1
+                elif operator == "<" and limit > 0:
+                    operator, limit = "<=", int(limit) - 1
+                elif operator == "=" and limit == 0:
+                    operator = "<="
+            result.update(metric=metric, unit=unit, operator=operator)
         if (kind != "metric_limit" or result["unit"] == "count") and limit != int(limit):
             return None
         result["limit"] = limit
@@ -72,10 +84,39 @@ def canonical_constraint(item):
         if not isinstance(values, list) or not values or not all(
                 isinstance(value, str) and value.strip() and value.casefold() in quote.casefold() for value in values):
             return None
+        # An id restriction must name real ids: "general-guide" is a description, not a scope_id, and an allow-list
+        # of it would block every placement.
+        id_format = {"ad_id": r"ad_\d+", "scope_id": r"scope_\d+"}.get(dimension)
+        if id_format and not all(re.fullmatch(id_format, value.strip(), re.I) for value in values):
+            return None
         result.update(dimension=dimension, mode=mode, values=values)
     elif kind != "full_budget_reservation":
         return None
     return result
+
+
+
+# A leading article or country qualifier does not change which region is named ("the West Midlands",
+# "US Northeast"); dataset names that carry one ("US Pacific") still match literally first.
+REGION_QUALIFIERS = ("the", "us", "usa", "u_s", "united_states", "uk", "u_k", "gb", "united_kingdom", "great_britain")
+
+
+def without_qualifiers(key):
+    for qualifier in REGION_QUALIFIERS:
+        if key.startswith(qualifier + "_") and len(key) > len(qualifier) + 1:
+            return without_qualifiers(key[len(qualifier) + 1:])
+    return key
+
+
+def restriction_matches(dimension, actual, values):
+    """Whether a dataset value is named by a request value: exact after normalizing case and separators; for
+    regions also after dropping a leading article or country qualifier; for channels a platform name also names
+    its placements ("LinkedIn" -> linkedin_feed)."""
+    def norm(text):
+        return re.sub(r"[^0-9a-z]+", "_", str(text).casefold()).strip("_")
+    actual = norm(actual)
+    return any(actual == norm(v) or (dimension == "channel" and actual.startswith(norm(v) + "_")) or
+               (dimension == "region" and without_qualifiers(actual) == without_qualifiers(norm(v))) for v in values)
 
 
 def booking_economics(request, constraints, ad_id, limits):

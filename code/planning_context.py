@@ -11,14 +11,166 @@ WINDOW = re.compile(r"(\d{4}-\d{2}-\d{2})\s+(?:through|to|–)\s+(\d{4}-\d{2}-\d
 SCOPE_FIELDS = ("country", "region", "audience", "channel", "device", "os", "language", "age_band")
 
 
+MONTHS = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+          "november", "december")
+DATE = r"(\d{4}-\d{2}-\d{2}|(?:" + "|".join(MONTHS) + r")\s+\d{1,2})"
+NUMBER_WORDS = {"zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7}
+SENTENCE = re.compile(r"(?<=[.!?])\s+")
+QUOTE_FIELDS = {
+    "media_per_arm_usd": re.compile(PRICE + r"\s+(?:for each|per|each)\s+arm", re.I),
+    "total_usd": re.compile(r"costs?\s+" + PRICE + r"\s+total", re.I),
+    "setup_fee_usd": re.compile(r"setup(?:\s+fee)?\s+is\s+" + PRICE + r"|" + PRICE
+                                + r"\s+(?:once|one-time(?:\s+setup)?)", re.I),
+    "required_per_arm": re.compile(r"\b(?:must book|takes|needs)\s+(\d+)", re.I),
+    "available_per_arm": re.compile(r"(\d+)\s+(?:available|approved\s+unique\s+\w+|unique\s+\w+\s+available)"
+                                    r"\s+per arm", re.I),
+    "assigned_per_day": re.compile(r"(\d+)\s+assigned\s+per arm (?:per|each) day|"
+                                   r"(?:assign|deliver|delivers)\s+(\d+)\s+per arm (?:per|each) day", re.I),
+}
+SLOT = re.compile(r"^(\w+)\s+costs?\s+\$", re.I)
+QUOTE_START = re.compile(r"(?:test slot is|begins|\bstart(?:s|ing)?(?:\s+on)?)\s+" + DATE, re.I)
+REVIEW_DAYS = re.compile(r"allow\s+(\w+)\s+(?:more\s+)?days?\s+after delivery", re.I)
+RESULT_DEADLINE = re.compile(r"\b(?:results?|report|settle|readout|review|deadline)\b", re.I)
+
+
+def parse_date(text, cutoff):
+    """An ISO date, or a month and day in the cutoff's year (the next year if that would precede the cutoff by months)."""
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return date.fromisoformat(text)
+    month, day = text.split()
+    base = date.fromisoformat(cutoff)
+    value = date(base.year, MONTHS.index(month.lower()) + 1, int(day))
+    return value.replace(year=base.year + 1) if (base - value).days > 180 else value
+
+
+def question_deadline(question, cutoff):
+    """The result date the question asks the test to meet."""
+    for sentence in SENTENCE.split(question):
+        if RESULT_DEADLINE.search(sentence) and (found := re.search(DATE, sentence, re.I)):
+            return parse_date(found[1], cutoff), found[0]
+    return None, None
+
+
+def number(text):
+    return int(text) if text.isdigit() else NUMBER_WORDS.get(text.lower())
+
+
+def signed_test_quote(source, scope_id, ad_id, cutoff):
+    """Slots priced in the current signed limit record for this ad and scope, with start date and review days."""
+    for row in source.ad_constraints(scope_id, ad_id, cutoff):
+        text = row["reason"]
+        start, review = QUOTE_START.search(text), REVIEW_DAYS.search(text)
+        sentences = SENTENCE.split(text)
+        named = [s for s in sentences if SLOT.search(s)]
+        parts = [(SLOT.search(s)[1].lower(), s) for s in named] or [("signed", text)]
+        slots = []
+        for name, part in parts:
+            slot = {"name": name}
+            for field, pattern in QUOTE_FIELDS.items():
+                found = pattern.search(part)
+                value = next((g for g in found.groups() if g), None) if found else None
+                slot[field] = (float(value.replace(",", "")) if field.endswith("_usd") else int(value)) \
+                    if value else None
+            if re.search(r"no setup (?:charge|fee)", part, re.I):
+                slot["setup_fee_usd"] = 0.0
+            if (slot["media_per_arm_usd"] is None and slot["total_usd"] is None) or slot["required_per_arm"] is None:
+                continue
+            slots.append(slot)
+        if slots and start and review and number(review[1]) is not None:
+            return {"source_id": row["limit_id"], "source_text": text, "start": parse_date(start[1], cutoff),
+                    "review_days": number(review[1]), "exclusive": bool(re.search(r"mutually exclusive", text, re.I)),
+                    "slots": slots}
+    return None
+
+
+def assess_quote(quote, remaining, deadline):
+    """Cost, capacity and result date per slot; pick the largest slot that fits all three."""
+    assessed = []
+    for slot in quote["slots"]:
+        cost = (Decimal(str(slot["total_usd"])) if slot["total_usd"] is not None else
+                2 * Decimal(str(slot["media_per_arm_usd"])) + Decimal(str(slot["setup_fee_usd"] or 0)))
+        required, available, per_day = (slot[k] for k in ("required_per_arm", "available_per_arm", "assigned_per_day"))
+        delivery_days = -(-required // per_day) if per_day else None
+        result = (quote["start"] + timedelta(days=delivery_days + quote["review_days"])
+                  if delivery_days is not None else None)
+        row = {**slot, "cost_usd": float(cost), "delivery_days": delivery_days,
+               "result_date": result.isoformat() if result else None,
+               "capacity_ok": available >= required if available is not None else None,
+               "fits_budget": cost <= Decimal(str(remaining)),
+               "fits_deadline": result <= deadline if result and deadline else None}
+        gaps = []
+        if row["capacity_ok"] is False:
+            gaps.append(f"{required - available} more eligible recipients per arm")
+        if row["fits_budget"] is False:
+            gaps.append(f"${cost - Decimal(str(remaining))} more test budget")
+        if row["fits_deadline"] is False:
+            gaps.append(f"a result deadline of {result.isoformat()} or later, or a start "
+                        f"{(result - deadline).days} day(s) earlier")
+        row["feasible"] = all(row[k] is True for k in ("capacity_ok", "fits_budget", "fits_deadline"))
+        row["needed_to_run"] = gaps
+        assessed.append(row)
+    feasible = [row for row in assessed if row["feasible"]]
+    chosen = max(feasible, key=lambda row: row["required_per_arm"]) if feasible else None
+    return assessed, chosen
+
+
+COMPETITORS = re.compile(r"\b(?:competitors?|competing|rivals?|similar (?:compan(?:y|ies)|brands?)|other brands?)\b", re.I)
+
+
+# "Recommend a follow-up creative test for ad_46 only if the current cohort has a settled count of zero."
+FOLLOW_UP_TEST = re.compile(r"\b(?:recommend|propose|plan|run)\s+(?:a\s+|any\s+|the\s+)?(?:follow[- ]up\s+)?"
+                            r"(?:[\w-]+\s+){0,2}test\s+for\s+(ad_\d+)\s+only\s+(?:if|when|while)\b([^.!?]*)", re.I)
+ZERO_SETTLED = re.compile(r"\bsettled\s+(?:confirmed\s+)?(?:outcome\s+)?count\s+(?:of|is)\s+(?:zero|0)\b", re.I)
+
+
+def test_condition(question):
+    """A follow-up test the request allows for one ad only under a condition, or None.
+
+    requires_settled_count is 0 for "only if ... settled count of zero"; None when the condition is not one
+    the planner can check, in which case no test is proposed and the case goes to review.
+    """
+    found = FOLLOW_UP_TEST.search(question)
+    if not found:
+        return None
+    return {"ad_id": found[1].lower(), "source_text": found[0].strip(),
+            "requires_settled_count": 0 if ZERO_SETTLED.search(found[2]) else None}
+
+
+def plain(text):
+    return re.sub(r"[’'`]", "", text or "").casefold()
+
+
 def peer_extracts(source, request):
-    for delivery_id in dict.fromkeys(DELIVERIES.findall(request["question"])):
+    """Peer deliveries the request points to: named delivery IDs, or a named peer brand's ads."""
+    cutoff, question = request["as_of"], request["question"]
+    named = set()
+    for delivery_id in dict.fromkeys(DELIVERIES.findall(question)):
         delivery = source.delivery.get(delivery_id.lower())
-        if not delivery or delivery["delivery_date"] > request["as_of"]:
+        if not delivery or delivery["delivery_date"] > cutoff:
             continue
         ad = source.ads.get(delivery["ad_id"], {})
         if ad.get("ad_source") == "peer" and ad.get("campaign_id") == request["campaign_id"]:
+            named.add(ad["ad_id"])
             yield delivery
+    peers = [ad for ad in source.ads.values()
+             if ad["ad_source"] == "peer" and ad["campaign_id"] == request["campaign_id"] and ad["ad_id"] not in named]
+    text = plain(question)
+    wanted = [ad for ad in peers if ad.get("brand") and plain(ad["brand"]) in text]
+    if not wanted and COMPETITORS.search(question):
+        wanted = peers
+    if not wanted:
+        return
+    client_regions = {scope["region"] for scope in source.scopes.get((request["case_id"],), ()) if scope["eligible"]}
+    deliveries_by_ad = {}
+    for delivery in source.delivery.values():
+        if delivery["ad_id"] in {ad["ad_id"] for ad in wanted} and delivery["delivery_date"] <= cutoff:
+            deliveries_by_ad.setdefault(delivery["ad_id"], []).append(delivery)
+    for ad in sorted(wanted, key=lambda ad: ad["ad_id"]):
+        # One delivery per peer ad: prefer a market the client can fund, then the most recent.
+        options = deliveries_by_ad.get(ad["ad_id"], [])
+        if options:
+            yield max(options, key=lambda d: (source.scope_by_id.get(d["scope_id"], {}).get("region") in client_regions,
+                                              d["delivery_date"], d["delivery_id"]))
 
 
 def check_peer(source, request, peer, clients):
@@ -120,6 +272,36 @@ def design_test(request, allocation, remaining, observation, source, scope, deli
         proposal["request_source_text"] = test_quote
     if observation and observation.get("source_id"):
         proposal["source_ids"].append(observation["source_id"])
+    cutoff, decision_deadline = request["as_of"], request.get("decision_deadline")
+    asked_by, asked_text = question_deadline(question, cutoff)
+    quote = signed_test_quote(source, scope["scope_id"], allocation["ad_variant_id"], cutoff)
+    if quote:
+        # The signed quote prices the slot and fixes its start, delivery rate and review days.
+        assessed, chosen = assess_quote(quote, remaining, asked_by or (
+            date.fromisoformat(decision_deadline) if decision_deadline else None))
+        pick = chosen or assessed[0]
+        result = date.fromisoformat(pick["result_date"]) if pick["result_date"] else None
+        proposal["source_ids"].append(quote["source_id"])
+        proposal.update(estimated_cost_usd=pick["cost_usd"], available_for_test_usd=remaining,
+                        media_per_arm_usd=pick["media_per_arm_usd"], setup_fee_usd=pick["setup_fee_usd"],
+                        fits_budget=pick["fits_budget"], fits_deadline=pick["fits_deadline"],
+                        feasible=chosen is not None,
+                        signed_quote={"source_id": quote["source_id"], "start_date": quote["start"].isoformat(),
+                                      "review_days": quote["review_days"], "mutually_exclusive": quote["exclusive"],
+                                      "selected_slot": chosen["name"] if chosen else None, "slots": assessed})
+        proposal["timing"] = {
+            "start_date": quote["start"].isoformat(), "delivery_days": pick["delivery_days"],
+            "review_days": quote["review_days"], "result_date": pick["result_date"],
+            "test_result_deadline": asked_by.isoformat() if asked_by else None,
+            "decision_deadline": decision_deadline,
+            "can_inform_current_decision": (result <= date.fromisoformat(decision_deadline)
+                                            if result and decision_deadline else None),
+            "source_ids": [quote["source_id"]]}
+        if asked_text:
+            proposal["timing"]["deadline_source_text"] = asked_text
+        if not chosen:
+            proposal["needed_to_run"] = {row["name"]: row["needed_to_run"] for row in assessed}
+        return proposal, any(pick[key] is None for key in ("capacity_ok", "fits_budget", "fits_deadline"))
     price = re.search(PRICE + r"(?:\s+of\s+\w+(?:\s+\w+){0,3})?(?:\s+|\s*-\s*)"
                       r"(?:per|(?:for\s+)?each)[\s-]+arm", question, re.I)
     fee = re.search(PRICE + r"\s+(?:one-time|setup)\s+(?:setup\s+)?fee", question, re.I)
@@ -134,8 +316,9 @@ def design_test(request, allocation, remaining, observation, source, scope, deli
                         media_per_arm_usd=float(arm_price) if arm_price is not None else None,
                         setup_fee_usd=float(setup) if fee else None,
                         fits_budget=cost <= Decimal(str(remaining)) if cost is not None else None)
-    timing_requested = bool(re.search(r"review date|deadline|results? by|test slot|settle by", question, re.I))
-    deadline = re.search(r"(?:results?|review|settle|readout)[^.?!]{0,50}?\b(\d{4}-\d{2}-\d{2})\b", question, re.I)
+    timing_requested = bool(re.search(r"review date|deadline|results? by|test slot|settle by|report by|readout",
+                                      question, re.I))
+    deadline = asked_by and asked_by.isoformat()
     duration = re.search(r"\b(\d+)\s*[- ]day(?:s)?\s+(?:run|delivery|test|flight)\b|"
                          r"\b(?:run|deliver|test)\s+for\s+(\d+)\s+days\b", question, re.I)
     run_days = int(duration[1] or duration[2]) if duration else None
@@ -159,10 +342,9 @@ def design_test(request, allocation, remaining, observation, source, scope, deli
         start = date.fromisoformat(request["as_of"])
         earliest = (start + timedelta(days=minimum + (run_days or 0))) if minimum is not None else None
         estimate = (start + timedelta(days=historical + (run_days or 0))) if historical is not None else None
-        decision_deadline = request.get("decision_deadline")
         proposal["timing"] = {"delivery_days": run_days, "historical_reporting_or_review_days": historical,
                               "minimum_review_window_days": minimum,
-                              "test_result_deadline": deadline[1] if deadline else None,
+                              "test_result_deadline": deadline,
                               "decision_deadline": decision_deadline,
                               "earliest_result_lower_bound": earliest.isoformat() if earliest else None,
                               "historical_lag_estimate_if_delivery_starts_now": estimate.isoformat() if estimate else None,
@@ -170,7 +352,7 @@ def design_test(request, allocation, remaining, observation, source, scope, deli
                                                                earliest > date.fromisoformat(decision_deadline) else None),
                               "source_ids": sorted(set(timing_refs))}
         if deadline:
-            days = (date.fromisoformat(deadline[1]) - date.fromisoformat(request["as_of"])).days
+            days = (asked_by - date.fromisoformat(request["as_of"])).days
             fits = None
             if minimum is not None and days < minimum:
                 fits = False

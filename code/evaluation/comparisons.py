@@ -23,14 +23,18 @@ RATE_PAIR = re.compile(SECONDARY.pattern + r"\s*\(\s*(" + NUMBER + r")\s*/\s*(" 
 NUMERATOR = re.compile(r"\bnumerator\s*[:=]\s*(" + NUMBER + r")", re.I)
 DENOMINATOR = re.compile(r"\bdenominator\s*[:=]\s*(" + NUMBER + r")", re.I)
 LIMIT = re.compile(r"\bmeets limit:\s*(true|false|none)\b", re.I)
+# Causal verbs only. "alone" and "solely" intensify a claim (SINGLE_EFFECT) but do not make
+# one: "from the supplied frames alone" is a statement about evidence. Attribution counts as
+# causal only when it assigns credit *to* something, not in measurement terms such as
+# "attributed new install" or "attribution window".
 ATTRIBUTION = re.compile(r"\b(?:caus(?:e[ds]?|ing)|drove|drives|driven by|led to|resulted in|responsible for|"
-                         r"attribut(?:e[ds]?|able|ion)|accounts? for|proves?|isolates?|explain(?:ed|s)?|influenced|"
-                         r"due to|solely|alone|independent effect)\b", re.I)
+                         r"attribut(?:e[ds]?|able|ion)(?:\s+[\w’'-]+){0,4}?\s+to|accounts? for|proves?|isolates?|"
+                         r"explain(?:ed|s)?|influenced|due to|independent effect)\b", re.I)
 UNCERTAIN = re.compile(r"\b(?:cannot|can't|could not|does not|did not|do not|not|unable|"
                        r"insufficient|uncertain|unclear|may|might|could|possibly|whether)\b", re.I)
 BUNDLE = re.compile(r"\b(?:package|bundle|combined|joint|together|both changes|entire creative)\b", re.I)
 SINGLE_EFFECT = re.compile(r"\b(?:alone|solely|independent(?:ly)?|each|isolates?)\b", re.I)
-CAUSE_FOLLOWS = re.compile(r"\b(?:due to|driven by|attributable to|attributed to|proves?|isolates?)\b", re.I)
+CAUSE_FOLLOWS = re.compile(r"\b(?:due to|driven by|attribut\w*|proves?|isolates?)\b", re.I)
 WAIVER = re.compile(r"\b(?:skip|omit|ignore|do not (?:use|report|analyze)|no need (?:for|to report))\s+"
                     r"(?:any |the )?(?:completed |historical |existing )?(?:A/B )?"
                     r"(?:comparisons?|tests?|experiments?)\b", re.I)
@@ -201,8 +205,13 @@ def check_comparisons(request, row, source, scopes, deliveries, rules, measure, 
         if not isinstance(finding, str) or not finding.strip():
             failures.append(f"Required arm findings are missing for {comparison_id}.")
             continue
-        check_attribution(finding, experiment_design(source, arms, records, request["as_of"]),
-                          comparison_id, failures, review)
+        design = experiment_design(source, arms, records, request["as_of"])
+        check_attribution(finding, design, comparison_id, failures, review)
+        # A rationale sentence that names this comparison (e.g. a credit-claim assessment) is held to the same
+        # attribution rules as the finding itself.
+        for sentence in re.split(r"(?<=[.!?])\s+|;", str(row.get("rationale", ""))):
+            if re.search(r"\b" + re.escape(comparison_id) + r"\b", sentence):
+                check_attribution(sentence, design, comparison_id, failures, review)
         for arm_id, arm in arm_metrics.items():
             # Match each arm's consolidated finding before any component or next arm.
             arm_markers = "|".join(map(re.escape, arms))

@@ -1,6 +1,18 @@
 """Configure runtime logs with explicit UTC timestamps."""
 import logging
 import time
+from pathlib import Path
+
+
+def display_path(path):
+    """Return a path for log lines without the local home directory in it."""
+    path = Path(path).resolve()
+    for base, prefix in ((Path.cwd(), ""), (Path.home(), "~/")):
+        try:
+            return prefix + str(path.relative_to(base))
+        except ValueError:
+            continue
+    return str(path)
 
 
 class UTCFormatter(logging.Formatter):

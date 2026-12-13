@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
+from checkpoint import ResponseCache
 from constraints import DIMENSIONS, canonical_constraint, rule_constraints
 
 FIELDS = {*DIMENSIONS, "confirmed_outcomes", "proven_option"}
@@ -75,6 +76,90 @@ class Extraction:
     unresolved: list = field(default_factory=list)
     conflicts: list = field(default_factory=list)
     semantic_available: bool = False
+    # Wording that is not a rollout constraint but is still accounted for: metric definitions
+    # (checked through the reports' own measurement definitions), restatements of a covered
+    # rule, and conditions on a proposed test (checked separately by the evaluator).
+    covered: list = field(default_factory=list)
+    test_conditions: list = field(default_factory=list)
+    # Independent verdicts on signed creative requirements, keyed "scope_id|ad_id", and the digest of
+    # the planner observations they were judged from.
+    creative_verdicts: dict = field(default_factory=dict)
+    creative_digest: str | None = None
+    # Model calls and tokens spent producing this extraction, across runs that reused it.
+    model_usage: dict | None = None
+
+
+# The brief's success-criteria entries define the primary metric and qualifying outcome.
+# Outcome reports carry the matching measurement definition, and the evaluator only counts
+# outcomes whose reports share one definition, so these entries are not rollout rules.
+BRIEF_DEFINITION_ENTRY = re.compile(r"^\s*-\s*\*\*(?:Primary metric|Qualifying outcome)\*\*.*$", re.I | re.M)
+# A request sentence that defines how an audited rate is computed, e.g. "Divide audited X by all
+# audited Y." or "The audit includes ...". The threshold on that rate is a separate sentence.
+AUDIT_DEFINITION = re.compile(
+    r"^\s*(?:divide\b.+\bby\b|(?:the|this|that)\s+(?:[\w-]+\s+){0,2}audit\s+(?:also\s+)?"
+    r"(?:includes|combines|excludes|covers|counts)\b|it\s+(?:also\s+)?(?:includes|excludes)\b)", re.I)
+# "Book at most one complete block at its signed amount. No partial blocks." The evaluator checks
+# this against the signed, indivisible booking records instead of leaving it unresolved.
+BLOCK_RESTATEMENT = re.compile(
+    r"^\s*(?:book\s+at\s+most\s+one\s+complete\s+block(?:\s+at\s+its\s+signed\s+amount)?|"
+    r"no\s+partial\s+blocks?)\s*[.!]?\s*$", re.I)
+TEST_CONDITION = re.compile(
+    r"\b(?:recommend|propose)\s+(?:a\s+|any\s+)?follow[- ]up\s+(?:[\w-]+\s+){0,2}test\s+for\s+(ad_\d+)\s+"
+    r"only\s+if\b[^.]*\bsettled\s+(?:confirmed\s+)?(?:outcome\s+)?count\s+(?:of|is)\s+(?:zero|0)\b", re.I)
+
+
+SINGLE_BOOKING = re.compile(r"\b(?:can|may)\s+(?:reserve|book|fund|take)\s+only\s+one\b|"
+                            r"\bonly\s+one\s+(?:block|booking|reservation)\b", re.I)
+# "after you check the returns ceiling": the request's own structured secondary limit, named in words.
+NAMED_LIMIT = re.compile(r"\b([a-z]+(?:-[a-z]+)?)\s+(ceiling|cap|maximum|floor|minimum|limit)\b", re.I)
+LIMIT_DIRECTION = {"ceiling": "<=", "cap": "<=", "maximum": "<=", "floor": ">=", "minimum": ">="}
+
+
+# Obligations besides the named limit that keep a sentence unresolved.
+OTHER_OBLIGATION = re.compile(
+    r"\b(?:reconcil\w*|contribution|credit\w*|value|leave|hold|retain|reserve the right|unless|only if|if|"
+    r"must|shall|require[sd]?|exclude\w*|do not|don.t|never|approv\w*|sign[- ]off)\b", re.I)
+
+
+def restates_secondary_limit(sentence, metric, operator):
+    if re.search(r"\d", sentence) or not metric:
+        return False
+    key = f"_{metric.casefold()}_"
+    for match in NAMED_LIMIT.finditer(sentence):
+        word = match[1].casefold().replace("-", "_")
+        stems = {word, word[:-1] if word.endswith("s") else word}
+        direction = LIMIT_DIRECTION.get(match[2].casefold())
+        rest = sentence[:match.start()] + sentence[match.end():]
+        if (any(f"_{stem}_" in key for stem in stems) and direction in (None, operator)
+                and not OTHER_OBLIGATION.search(rest)):
+            return True
+    return False
+
+
+def sentences_of(text):
+    return [part for part in SENTENCES.split(text) if part.strip()]
+
+
+def classify_unresolved(item, brief, reservation=False, secondary_metric=None, secondary_operator=None):
+    """Return why unresolved wording is accounted for, or None when it still needs review."""
+    text = item["source_text"]
+    if item["source_id"].startswith("campaign_"):
+        entries = BRIEF_DEFINITION_ENTRY.findall(brief)
+        if any(text.strip() in entry for entry in entries):
+            return "measurement_definition"
+    parts = sentences_of(text)
+    if parts and AUDIT_DEFINITION.search(parts[0]) and all(
+            AUDIT_DEFINITION.search(part) for part in parts):
+        return "measurement_definition"
+    if parts and all(BLOCK_RESTATEMENT.search(part) for part in parts):
+        return "block_booking"
+    if parts and all(SINGLE_BOOKING.search(part) and not re.search(r"\d", part) for part in parts):
+        return "single_booking"
+    if parts and all(restates_secondary_limit(part, secondary_metric, secondary_operator) for part in parts):
+        return "secondary_limit_restatement"
+    if TEST_CONDITION.search(text) and not ROLLOUT_ACTION.search(text):
+        return "test_condition"
+    return None
 
 
 def normalize_operator(operator):
@@ -353,10 +438,63 @@ def merge(rules):
     return list(merged.values()), conflicts
 
 
-def semantic_extract(model, request, brief, metrics):
+def diagnostics(extraction):
+    """Deterministic comparison of the regex and semantic extractors for one case, computed from the merged rules
+    and recorded conflicts alone (no model call), so it can be recomputed from extracted_constraints.jsonl.
+
+    Each merged rule is regex-only, semantic-only or shared (both extractors produced the same rule). A
+    semantic-vs-regex conflict counts once as a disagreement. Agreement = shared / (shared + regex-only +
+    semantic-only + conflicts); it is None when the semantic extractor did not run or neither found a rule.
+    """
+    counts = {"regex_only": 0, "semantic_only": 0, "shared": 0}
+    by_kind = {}
+    for rule in extraction.rules:
+        extractors = {source.get("extractor") for source in rule.get("sources", [])} or {rule.get("extractor")}
+        bucket = ("shared" if {"regex", "semantic"} <= extractors else
+                  "regex_only" if extractors == {"regex"} else "semantic_only")
+        counts[bucket] += 1
+        by_kind.setdefault(rule["kind"], dict.fromkeys(counts, 0))[bucket] += 1
+    disagreements = sum(conflict["conflict_type"] == "semantic_vs_regex" for conflict in extraction.conflicts)
+    other = len(extraction.conflicts) - disagreements
+    compared = sum(counts.values()) + disagreements
+    if not extraction.semantic_available:
+        status, rate = "not_compared", None
+    elif compared == 0:
+        status, rate = "both_empty", None
+    else:
+        rate = counts["shared"] / compared
+        status = "full" if rate == 1 else "none" if counts["shared"] == 0 else "partial"
+    return {**counts, "conflicts": disagreements, "same_extractor_conflicts": other, "agreement": rate,
+            "status": status, "by_kind": by_kind}
+
+
+class SemanticCache:
+    """One semantic extraction per distinct payload, shared by every case that sends it.
+
+    The model call depends on the payload alone (question, brief, structured threshold, metric keys), so cases
+    that share a payload share its answer. It uses the planner's ResponseCache rules: concurrent requests wait for
+    one call and share its result, a failure included; a later request starts one new shared attempt, at most
+    ResponseCache.MAX_ROUNDS per payload. Each caller receives its own copy.
+    """
+
+    def __init__(self):
+        self.cache = ResponseCache()
+
+    calls = property(lambda self: self.cache.calls)
+    hits = property(lambda self: self.cache.hits)
+    shared_failures = property(lambda self: self.cache.shared_failures)
+    exhausted = property(lambda self: self.cache.exhausted)
+
+    def get(self, payload, ask):
+        return self.cache.get(ResponseCache.key(payload), ask, stage="evaluator_extraction")
+
+
+def semantic_extract(model, request, brief, metrics, cache=None):
     payload = {"question": request["question"], "brief": brief, "structured_secondary_metric": request["secondary_metric"],
                "secondary_operator": request["secondary_operator"], "secondary_limit_pct": request["secondary_limit_pct"],
                "available_secondary_metric_keys": sorted(metrics)}
+    if cache is not None:
+        return cache.get(payload, lambda: semantic_extract(model, request, brief, metrics))
     return model.ask(
         "Independently extract explicit material rollout constraints from this original question and brief. "
         "Return JSON with rules and unresolved arrays. Each rule has source ('question' or 'brief'), "
@@ -375,7 +513,8 @@ def semantic_extract(model, request, brief, metrics):
         "Do not turn a condition or exception you cannot express into an unconditional rule. Put complex, "
         "unresolved material requirements in unresolved as {source, source_text, reason}. "
         "Skip restatements of the structured secondary threshold, background, and test-only instructions. "
-        "Do not assess any proposed decision.\n" + json.dumps(payload, ensure_ascii=False))
+        "Do not assess any proposed decision.\n" + json.dumps(payload, ensure_ascii=False),
+        stage="evaluator_extraction")
 
 
 def material(sentence):
@@ -414,14 +553,14 @@ def ground_scope(rule, scopes):
     return True
 
 
-def extract(request, brief, scopes, metrics, model=None):
+def extract(request, brief, scopes, metrics, model=None, cache=None):
     sources = {"question": (request["question"], request["case_id"]), "brief": (brief, request["campaign_id"])}
     local = [rule for label, (text, source_id) in sources.items()
              for rule in regex_rules(text, source_id, scopes, metrics, campaign=label == "brief")]
     result = Extraction()
     semantic_rules = []
     if model is not None:
-        response = semantic_extract(model, request, brief, metrics)
+        response = semantic_extract(model, request, brief, metrics, cache)
         if isinstance(response, dict) and isinstance(response.get("rules"), list) and isinstance(response.get("unresolved"), list):
             result.semantic_available = True
             for key in ("rules", "unresolved"):
@@ -488,4 +627,16 @@ def extract(request, brief, scopes, metrics, model=None):
                           else "Material rollout language has no independently verified interpretation.")
                 result.unresolved.append({"source_id": source_id, "source_text": sentence,
                                           "sentence_text": original, "reason": reason})
+    remaining = []
+    for item in result.unresolved:
+        kind = classify_unresolved(item, brief, reservation, request["secondary_metric"],
+                                   request["secondary_operator"])
+        if kind is None:
+            remaining.append(item)
+        elif kind == "test_condition":
+            ad_id = TEST_CONDITION.search(item["source_text"])[1]
+            result.test_conditions.append({**item, "ad_id": ad_id, "requires_settled_count": 0})
+        else:
+            result.covered.append({**item, "covered_as": kind})
+    result.unresolved = remaining
     return result

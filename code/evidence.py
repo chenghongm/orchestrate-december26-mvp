@@ -36,33 +36,65 @@ def latest(rows, cutoff, date="reported_on"):
                key=lambda row: row[date], default=None)
 
 
+CHUNK_ROWS = 5000
+# Lookups built from each table: (attribute, key). A tuple key groups rows in lists; a field name maps one row per key.
+INDEXES = {
+    "case_scopes": (("scopes", ("case_id",)), ("scope_by_id", "scope_id")),
+    "ads": (("ads", "ad_id"),),
+    "delivery_report": (("deliveries", ("scope_id",)), ("delivery", "delivery_id")),
+    "outcome_reports": (("outcomes", ("delivery_id", "event")),),
+    "secondary_reports": (("secondary", ("delivery_id", "metric")),),
+    "ad_limits": (("limits", ("scope_id", "ad_id")),),
+    "video_segment_metrics": (("segments", ("delivery_id",)),),
+    "ab_tests": (("arms", ("comparison_id",)), ("comparisons", ("delivery_id",))),
+}
+
+
+def read_chunks(path, table, chunk_rows=CHUNK_ROWS):
+    """Yield a read-only table as lists of at most chunk_rows rows."""
+    uri = (path / f"{table}.sqlite").resolve().as_uri()
+    with closing(sqlite3.connect(f"{uri}?mode=ro", uri=True)) as connection:
+        connection.row_factory = sqlite3.Row
+        cursor = connection.execute(f"SELECT * FROM {table}")
+        while chunk := cursor.fetchmany(chunk_rows):
+            yield [dict(row) for row in chunk]
+
+
 class Evidence:
-    def __init__(self, path):
+    def __init__(self, path, chunk_rows=CHUNK_ROWS):
         self.dataset = path
-        tables = {}
+        for structures in INDEXES.values():
+            for name, key in structures:
+                setattr(self, name, defaultdict(list) if isinstance(key, tuple) else {})
+        # The version hash and the lookups are built one chunk at a time, so no full
+        # table copy or whole-dataset serialization is held in memory.
+        hasher = hashlib.sha256()
         for table in TABLES:
-            uri = (path / f"{table}.sqlite").resolve().as_uri()
-            with closing(sqlite3.connect(f"{uri}?mode=ro", uri=True)) as connection:
-                connection.row_factory = sqlite3.Row
-                tables[table] = [dict(row) for row in connection.execute(f"SELECT * FROM {table}")]
-        self.version = digest(tables)
-        self.scopes = index(tables["case_scopes"], "case_id")
-        self.scope_by_id = {row["scope_id"]: row for row in tables["case_scopes"]}
-        self.ads = {ad["ad_id"]: ad for ad in tables["ads"]}
-        self.deliveries = index(tables["delivery_report"], "scope_id")
-        self.delivery = {row["delivery_id"]: row for row in tables["delivery_report"]}
-        self.outcomes = index(tables["outcome_reports"], "delivery_id", "event")
-        self.secondary = index(tables["secondary_reports"], "delivery_id", "metric")
-        self.limits = index(tables["ad_limits"], "scope_id", "ad_id")
-        self.segments = index(tables["video_segment_metrics"], "delivery_id")
-        self.arms = index(tables["ab_tests"], "comparison_id")
-        self.comparisons = index(tables["ab_tests"], "delivery_id")
+            hasher.update(f"<table {table}>".encode())
+            for chunk in read_chunks(path, table, chunk_rows):
+                for row in chunk:
+                    hasher.update(json.dumps(row, sort_keys=True).encode() + b"\n")
+                for name, key in INDEXES[table]:
+                    target = getattr(self, name)
+                    for row in chunk:
+                        if isinstance(key, tuple):
+                            target[tuple(row[field] for field in key)].append(row)
+                        else:
+                            target[row[key]] = row
         self.briefs = {}
-        for path in (path / "campaign_briefs").glob("*.md"):
-            content = path.read_text()
+        for brief in sorted((path / "campaign_briefs").glob("*.md")):
+            content = brief.read_text()
+            hasher.update(f"<brief {brief.name}>".encode() + content.encode())
             match = re.search(r"`(campaign_\d+)`", content)
             if match:
                 self.briefs[match.group(1)] = content
+        # Creative files are evidence too: a replaced asset must not reuse an old observation.
+        for media in sorted(p for p in (path / "media").rglob("*") if p.is_file()):
+            hasher.update(f"<media {media.relative_to(path).as_posix()}>".encode())
+            with media.open("rb") as file:
+                for block in iter(lambda: file.read(1 << 20), b""):
+                    hasher.update(block)
+        self.version = hasher.hexdigest()
 
     def case(self, request):
         scopes = self.scopes.get((request["case_id"],), ())

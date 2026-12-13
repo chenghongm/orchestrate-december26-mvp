@@ -1,24 +1,32 @@
 """Audit the published decision against the request and cutoff-eligible records."""
 import csv
+import hashlib
 import json
+import logging
 import math
 import re
 import sys
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 from pathlib import Path
+from threading import Lock
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from constraints import booking_economics
-from creative_evidence import approval, playback_windows, reviewed_windows, signed_requirements
+from creative_evidence import approval, cap_for_review, playback_windows, reviewed_windows, signed_requirements
+from evaluation.asks import check_answered_asks
 from evaluation.comparisons import check_comparisons
-from evaluation.extraction import Extraction, extract, merge
+from evaluation.creative_check import creative_verdicts, current_limits, inspection_digest
+from evaluation.extraction import (BLOCK_RESTATEMENT, SENTENCES, Extraction, SemanticCache, diagnostics, extract,
+                                   merge)
 from evidence import Evidence
 from planning_context import peer_extracts
+
+LOGGER = logging.getLogger(__name__)
 
 
 CENT = Decimal("0.01")
@@ -55,11 +63,27 @@ def secondary_counts(source, deliveries, metric, cutoff):
     return sum(r["numerator"] for r in reports), sum(r["denominator"] for r in reports), ids
 
 
-def unresolved_rollout(request, rules):
+TEST_SENTENCE = re.compile(r"\b(?:tests?|experiment|arms?|results?|settle|readout|setup)\b", re.I)
+TEST_QUOTE_REFERENCE = re.compile(r"\b(?:the\s+)?(?:current\s+|latest\s+)?signed\s+(?:quotes?|production note|"
+                                  r"placement note|test inventory|timeline)\b", re.I)
+
+
+def unresolved_rollout(request, rules, block_checked=False, quote_checked=False):
     question = request["question"]
+    if quote_checked:
+        # The signed test quote is recomputed by check_test_quote; the rest of each test sentence is still screened.
+        question = " ".join(TEST_QUOTE_REFERENCE.sub("", part) if TEST_SENTENCE.search(part) else part
+                            for part in SENTENCES.split(question))
     if any(rule["kind"] == "full_budget_reservation" for rule in rules):
         question = re.sub(r"[^.!?]*\b(?:leave|retain|hold)\b[^.!?]*\bpositive net value\b[^.!?]*[.!?]?",
                           "", question, flags=re.I)
+    if block_checked:
+        # The complete-block rule is verified against the signed booking records by check_blocks.
+        question = " ".join(part for part in SENTENCES.split(question) if not BLOCK_RESTATEMENT.search(part))
+        # References to the signed blocks themselves are covered by the same check; the rest of
+        # each sentence is still screened.
+        question = re.sub(r"\b(?:fixed (?:media )?(?:bookings?|reservations?)|signed (?:block|booking)s?"
+                          r"(?: quotes?)?|signed quotes?|block quotes?)\b", "", question, flags=re.I)
     for rule in rules:
         for quote in rule.get("sources", [rule]):
             question = question.replace(quote["source_text"], "")
@@ -81,6 +105,10 @@ def unresolved_rollout(request, rules):
     structured_limit = decimal(request["secondary_limit_pct"])
     return any(decimal(match[1]) != structured_limit for match in re.finditer(
         r"\b(?:at least|at most|no more than|no less than)\s+(\d+(?:\.\d+)?)\s*%", question, re.I))
+
+
+EVIDENCE_GAPS = ("missing comparable confirmed outcome or spend evidence", "missing settled ",
+                 "missing confirmed outcomes for a request threshold")
 
 
 @dataclass
@@ -106,8 +134,35 @@ class Candidate:
     def label(self):
         return f"{self.ad_id}/{self.scope_id}"
 
+    @property
+    def lacks_evidence(self):
+        """No settled primary or safety evidence at the cutoff, so funding it would be unsupported."""
+        return any(reason.startswith(EVIDENCE_GAPS) for reason in self.unknown)
 
-def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reservation, allow_ineligible=False):
+
+def named_by(dimension, actual, values):
+    """A request value names a dataset value when they agree ignoring case and separators; a platform name
+    ("LinkedIn") also names that platform's placements (linkedin_feed)."""
+    key = re.sub(r"[^0-9a-z]+", "_", str(actual).casefold()).strip("_")
+    for value in values:
+        wanted = re.sub(r"[^0-9a-z]+", "_", value.casefold()).strip("_")
+        if key == wanted or (dimension == "channel" and key.startswith(wanted + "_")):
+            return True
+        if dimension == "region" and unqualified(key) == unqualified(wanted):
+            return True
+    return False
+
+
+def unqualified(key):
+    """A region key without a leading article or country qualifier ("the_west_midlands", "us_northeast")."""
+    for prefix in ("the", "us", "usa", "u_s", "united_states", "uk", "u_k", "gb", "united_kingdom", "great_britain"):
+        if key.startswith(prefix + "_") and len(key) > len(prefix) + 1:
+            return unqualified(key[len(prefix) + 1:])
+    return key
+
+
+def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reservation, allow_ineligible=False,
+                       creative_verdicts=None):
     cutoff = request["as_of"]
     budget = decimal(request["budget_usd"])
     scope_id = scope["scope_id"]
@@ -121,10 +176,7 @@ def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reserva
     if scope["eligible"] is None or not ad:
         c.unknown.append("missing catalog or scope eligibility evidence")
 
-    limits = [r for r in source.limits.get((scope_id, ad_id), ())
-              if r["reported_on"] <= cutoff and r["effective_on"] <= cutoff]
-    version = max(((r["effective_on"], r["reported_on"]) for r in limits), default=None)
-    limits = [r for r in limits if (r["effective_on"], r["reported_on"]) == version]
+    limits = current_limits(source, scope_id, ad_id, cutoff)
     c.refs.update(r["limit_id"] for r in limits)
     caps = [decimal(r["max_spend_usd"]) for r in limits if r["max_spend_usd"] is not None]
     capacities = [r["remaining_capacity"] for r in limits if r["remaining_capacity"] is not None]
@@ -133,8 +185,14 @@ def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reserva
         facts = [reviewed_windows(source.dataset, asset, playback_windows(source, d["delivery_id"], cutoff))
                  for d in deliveries] if asset else []
         state = approval(terms, facts if all(facts) else [], ad)
+        judged = (creative_verdicts or {}).get(f"{scope_id}|{ad_id}")
+        if state not in ("passes", "fails") and judged and judged["status"] in ("passes", "fails"):
+            state = cap_for_review(judged["status"], terms)
         if state == "fails":
             c.blockers.append("delivered creative violates signed placement requirements")
+        elif state != "passes" and judged and judged["status"] == "disputed":
+            c.unknown.append(f"independent creative judgements disagree (evaluator {judged['own_status']}, "
+                             f"planner {judged['planner_status']})")
         elif state != "passes":
             c.unknown.append("signed creative eligibility requires verification")
     if len({(r["max_spend_usd"], r["remaining_capacity"]) for r in limits}) > 1:
@@ -221,7 +279,7 @@ def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reserva
             actual = ad_id if rule["dimension"] == "ad_id" else scope.get(rule["dimension"])
             if actual is None:
                 c.unknown.append(f"unknown {rule['dimension']} for allocation restriction")
-            elif (str(actual).casefold() in {v.casefold() for v in rule["values"]}) != (rule["mode"] == "allow"):
+            elif named_by(rule["dimension"], actual, rule["values"]) != (rule["mode"] == "allow"):
                 c.blockers.append(f"{rule['dimension']} violates a request allocation restriction")
 
     if c.count is not None and c.spend > 0:
@@ -256,12 +314,12 @@ def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reserva
     return c
 
 
-def extract_case(request, source, model=None):
+def extract_case(request, source, model=None, cache=None):
     scopes, deliveries = source.case(request)
     ids = {d["delivery_id"] for d in deliveries}
     metrics = {metric for (delivery_id, metric) in source.secondary if delivery_id in ids}
     metrics.add(request["secondary_metric"])
-    return extract(request, source.briefs.get(request["campaign_id"], ""), scopes, metrics, model)
+    return extract(request, source.briefs.get(request["campaign_id"], ""), scopes, metrics, model, cache)
 
 
 def audit(request, row, trace, source, extraction=None, diagnostics=None):
@@ -279,15 +337,19 @@ def audit(request, row, trace, source, extraction=None, diagnostics=None):
     extraction = extraction if extraction is not None else extract_case(request, source)
     rules = extraction.rules
     covered = rules + [rule for conflict in extraction.conflicts for rule in conflict["interpretations"]]
-    unresolved = unresolved_rollout(request, covered) or bool(extraction.unresolved)
+    block_rule = any(item.get("covered_as") == "block_booking" for item in extraction.covered)
+    quote_checked = check_test_quote(request, row, source, failures, review)
+    unresolved = unresolved_rollout(request, covered, block_rule, quote_checked) or bool(extraction.unresolved)
     ambiguous = unresolved or bool(extraction.conflicts)
     if unresolved or not brief:
         review.append("Review unresolved rollout wording or missing campaign brief.")
     reservation = any(r["kind"] == "full_budget_reservation" for r in rules)
     slot_limit = min((int(r["limit"]) for r in rules if r["kind"] == "maximum_allocations"), default=math.inf)
-    if reservation:
+    if reservation or any(item.get("covered_as") in ("block_booking", "single_booking")
+                          for item in extraction.covered):
         slot_limit = min(1, slot_limit)
-    candidates = {key: evaluate_candidate(request, source, by_scope[key[0]], key[1], ds, rules, reservation)
+    candidates = {key: evaluate_candidate(request, source, by_scope[key[0]], key[1], ds, rules, reservation,
+                                          creative_verdicts=extraction.creative_verdicts)
                   for key, ds in groups.items()}
     if any(s["eligible"] and not any(key[0] == s["scope_id"] for key in candidates) for s in scopes):
         review.append("An eligible scope has no delivery evidence at the cutoff.")
@@ -357,7 +419,9 @@ def audit(request, row, trace, source, extraction=None, diagnostics=None):
             failures.append(f"Unsupported full budget hold: {c.label} could accept up to ${c.cap:.2f}.")
     if remainder >= CENT:
         for key, c in candidates.items():
-            if c.blockers or not c.unknown or (key not in funded and len(funded) >= slot_limit):
+            # Holding back budget from a candidate without settled evidence is what the brief asks for.
+            if (c.blockers or not c.unknown or (key not in funded and c.lacks_evidence)
+                    or (key not in funded and len(funded) >= slot_limit)):
                 continue
             scope = by_scope[c.scope_id]
             scope_room = (decimal(scope["max_spend_usd"]) - scope_spend[c.scope_id]
@@ -394,6 +458,8 @@ def audit(request, row, trace, source, extraction=None, diagnostics=None):
                     continue
                 if alternative.score is not None and alternative.score < chosen.score - EPSILON:
                     continue
+                if alternative.lacks_evidence:
+                    continue  # Without settled evidence the alternative is not a feasible substitute.
                 if alternative.unknown or alternative.score is None:
                     review.append(f"Cannot compare {chosen.label} with {alternative.label}: "
                                   f"{'; '.join(alternative.unknown)}.")
@@ -411,12 +477,15 @@ def audit(request, row, trace, source, extraction=None, diagnostics=None):
 
     audit_citations(request, row, source, scopes, deliveries, refs, failures, review)
     check_comparisons(request, row, source, scopes, deliveries, rules, evaluate_candidate, failures, review)
+    check_test_conditions(extraction, candidates, row, failures, review,
+                          {scope["scope_id"] for scope in scopes if scope["eligible"]})
+    if block_rule:
+        check_blocks(request, source, candidates, funded, slot_limit, failures, review)
     if trace.get("test_feasibility_unresolved"):
         review.append("Check unresolved requested test pricing, timing, or capacity.")
     question = request["question"]
-    if re.search(r"\b(?:propose|design|recommend|plan) (?:an? |the )?(?:follow.up |new )?(?:A/B )?test\b",
-                 question, re.I) and not any(c["status"] == "proposed" for c in row["comparisons_json"]):
-        review.append("Check the requested test design.")
+    check_answered_asks(request, row, source, list(peer_extracts(source, request)), named_by,
+                        bool(extraction.test_conditions), failures, review)
     if re.search(r"\b(?:draft|write|create) (?:an? |the )?(?:new )?(?:creative brief|ad copy|headline)\b",
                  question, re.I) and not row["creative_recommendations_json"]:
         review.append("Check the requested creative deliverable.")
@@ -443,6 +512,195 @@ def audit(request, row, trace, source, extraction=None, diagnostics=None):
     if checked:
         reason += f" Checked {', '.join(checked[:6])}."
     return "PASS", reason
+
+
+SIGNED_BLOCK = re.compile(r"\bindivisible\b|\bfull block price\b|\bno partial (?:placement|block)", re.I)
+
+
+def check_blocks(request, source, candidates, funded, slot_limit, failures, review):
+    """Verify "book at most one complete block at its signed amount" against the signed records."""
+    cutoff = request["as_of"]
+    blocks = {}
+    for key, c in candidates.items():
+        signed = [r for r in current_limits(source, c.scope_id, c.ad_id, cutoff)
+                  if SIGNED_BLOCK.search(r["reason"] or "") and r["max_spend_usd"] is not None]
+        prices = {decimal(r["max_spend_usd"]) for r in signed}
+        if len(prices) == 1:
+            c.refs.update(r["limit_id"] for r in signed)
+            blocks[key] = prices.pop()
+    if not blocks:
+        review.append("Cannot verify the complete-block rule: no current signed indivisible booking record.")
+        return
+    for key, amount in funded.items():
+        if key not in blocks:
+            failures.append(f"{key[1]}/{key[0]} is funded without a signed indivisible block.")
+        elif amount != blocks[key]:
+            failures.append(f"{key[1]}/{key[0]} funds ${amount} instead of its complete ${blocks[key]} block.")
+    budget = decimal(request["budget_usd"])
+    projections, uncertain = {}, []
+    for key, price in blocks.items():
+        c = candidates[key]
+        if c.blockers or price > budget:
+            continue
+        if c.unknown or c.count is None or c.spend <= 0:
+            uncertain.append(c.label)
+            continue
+        projections[key] = int(price * c.count // c.spend)
+    if not projections:
+        return
+    best = max(projections.values())
+    chosen = [projections.get(key) for key in funded]
+    if funded and all(value is not None for value in chosen) and max(chosen) < best:
+        better = next(candidates[key].label for key, value in projections.items() if value == best)
+        failures.append(f"{better} projects {best} outcomes from its signed block, more than the funded block.")
+    elif not funded and slot_limit > 0 and best > 0 and not uncertain:
+        better = next(candidates[key].label for key, value in projections.items() if value == best)
+        failures.append(f"Unsupported hold: the signed block {better} projects {best} qualifying outcomes.")
+    if uncertain and (not funded or best > max((v for v in chosen if v is not None), default=-1)):
+        review.append("Cannot compare signed blocks for " + ", ".join(uncertain) + ".")
+
+
+def grounded_number(value, text, dollars=False):
+    """The number appears in the record as written (an integer amount, or a small count spelled out)."""
+    if value is None:
+        return False
+    number = decimal(value).normalize()
+    written = format(number, "f")
+    words = {2: "two", 3: "three", 4: "four", 5: "five", 1: "one"}
+    pattern = (r"\$" if dollars else r"(?<![\d.$])") + re.escape(written) + r"(?![\d])"
+    if re.search(pattern, text):
+        return True
+    return not dollars and number == number.to_integral() and int(number) in words and \
+        re.search(r"\b" + words[int(number)] + r"\b", text, re.I) is not None
+
+
+def check_test_quote(request, row, source, failures, review):
+    """Recompute a proposed test's cost, result date and slot choice from its signed quote record."""
+    from datetime import date, timedelta
+    cutoff = request["as_of"]
+    remaining = decimal(row["unallocated_budget_usd"])
+    checked = False
+    for comparison in row["comparisons_json"]:
+        quote = comparison.get("signed_quote")
+        if comparison.get("status") != "proposed" or not isinstance(quote, dict):
+            continue
+        label = f"test quote {quote.get('source_id')}"
+        records = {r["limit_id"]: r for r in current_limits(
+            source, (comparison.get("scope") or {}).get("scope_id"), comparison.get("base_ad_variant_id"), cutoff)}
+        record = records.get(quote.get("source_id"))
+        if not record:
+            failures.append(f"The {label} is not the current signed limit record for the tested ad and scope.")
+            continue
+        text = record["reason"] or ""
+        timing = comparison.get("timing") or {}
+        try:
+            start = date.fromisoformat(quote["start_date"])
+            review_days = int(quote["review_days"])
+            deadline = timing.get("test_result_deadline") or timing.get("decision_deadline")
+            deadline = date.fromisoformat(deadline) if deadline else None
+        except (KeyError, TypeError, ValueError):
+            review.append(f"Cannot read the start, review days or deadline of the {label}.")
+            continue
+        month_day = f"{start:%B} {start.day}"
+        if not (start.isoformat() in text or re.search(r"\b" + month_day + r"\b", text)) \
+                or not grounded_number(review_days, text):
+            failures.append(f"The {label} start date or review days are not in {record['limit_id']}.")
+            continue
+        if deadline and timing.get("test_result_deadline") and not (
+                deadline.isoformat() in request["question"] or
+                re.search(r"\b" + f"{deadline:%B} {deadline.day}" + r"\b", request["question"])):
+            failures.append(f"The {label} result deadline {deadline} is not in the request.")
+            continue
+        feasible, problems = [], []
+        for slot in quote.get("slots") or []:
+            try:
+                required, available, per_day = (int(slot[k]) for k in ("required_per_arm", "available_per_arm",
+                                                                       "assigned_per_day"))
+            except (KeyError, TypeError, ValueError):
+                problems.append(f"slot {slot.get('name')} lacks required, available or daily counts")
+                continue
+            if slot.get("total_usd") is not None:
+                cost, prices = decimal(slot["total_usd"]), [slot["total_usd"]]
+            else:
+                setup = slot.get("setup_fee_usd") or 0
+                cost = 2 * decimal(slot["media_per_arm_usd"]) + decimal(setup)
+                prices = [slot["media_per_arm_usd"]] + ([setup] if setup else [])
+                if not setup and not re.search(r"no setup|without setup", text, re.I) and \
+                        re.search(r"\bsetup\b|\bonce\b|one-time", text, re.I):
+                    problems.append(f"slot {slot.get('name')} omits the one-time setup in the record")
+            if not all(grounded_number(p, text, dollars=True) for p in prices) or not all(
+                    grounded_number(n, text) for n in (required, available, per_day)):
+                problems.append(f"slot {slot.get('name')} uses figures that are not in {record['limit_id']}")
+                continue
+            result = start + timedelta(days=math.ceil(required / per_day) + review_days)
+            if decimal(slot.get("cost_usd")) != cost or slot.get("result_date") != result.isoformat():
+                problems.append(f"slot {slot.get('name')} should cost ${cost} with a result on {result}")
+                continue
+            if available >= required and cost <= remaining and (deadline is None or result <= deadline):
+                feasible.append((required, slot.get("name"), cost, result))
+        if problems:
+            failures.append(f"The {label} is misread: " + "; ".join(problems) + ".")
+            continue
+        best = max(feasible, default=None)
+        if (best[1] if best else None) != quote.get("selected_slot") or bool(best) != bool(comparison.get("feasible")):
+            failures.append(f"The {label} should select {best[1] if best else 'no feasible slot'} for a "
+                            f"${remaining} test budget and a {deadline} result deadline.")
+            continue
+        if best and (decimal(comparison.get("estimated_cost_usd")) != best[2] or comparison.get("fits_budget") is not True
+                     or comparison.get("fits_deadline") not in (True, None)):
+            failures.append(f"The {label} summary disagrees with its selected slot.")
+            continue
+        checked = True
+    return checked
+
+
+def check_test_conditions(extraction, candidates, row, failures, review, eligible_scopes=None):
+    """A request may allow a follow-up test for one ad only while its current cohort's settled count is zero.
+
+    "Only if" makes the zero count a necessary condition, not an obligation: a proposal without it fails, but
+    declining the test when the count is zero is allowed (budget, timing or intent may rule it out). The current
+    cohort is the ad's deliveries in eligible case scopes; a pending report is not a zero count.
+    """
+    if not extraction.test_conditions:
+        return
+    comparisons = row.get("comparisons_json")
+    if not isinstance(comparisons, list):
+        review.append("The comparisons field is not a list; conditional follow-up tests cannot be checked.")
+        return
+    proposed = [c for c in comparisons if isinstance(c, dict) and c.get("status") == "proposed"]
+    # A proposal whose base ad is missing, blank or not a string cannot be matched to the condition's ad.
+    proposed_ads = [ad_key(c.get("base_ad_variant_id")) for c in proposed]
+    unreadable = proposed_ads.count(None)
+    for condition in extraction.test_conditions:
+        ad_id = ad_key(condition.get("ad_id"))
+        if ad_id is None:
+            review.append("A conditional follow-up test names no readable ad; the condition cannot be checked.")
+            continue
+        counts = [c.count for c in candidates.values() if ad_key(c.ad_id) == ad_id
+                  and (eligible_scopes is None or c.scope_id in eligible_scopes)]
+        established = bool(counts) and all(count is not None for count in counts)
+        met = established and sum(counts) == condition.get("requires_settled_count")
+        named = [ad for ad in proposed_ads if ad == ad_id]
+        others = sorted({ad for ad in proposed_ads if ad is not None} - {ad_id})
+        if named and not established:
+            failures.append(f"A follow-up test for {ad_id} was proposed although its settled count is not "
+                            "established at the cutoff; the request allows one only at a settled count of zero.")
+        elif named and not met:
+            failures.append(f"A follow-up test for {ad_id} was proposed although its settled count is "
+                            f"{sum(counts)}; the request allows one only at zero.")
+        if others:
+            message = (f"The request conditions the follow-up test on {ad_id}; a test was proposed for "
+                       f"{', '.join(others)} instead.")
+            (failures if not met else review).append(message)
+        if unreadable:
+            message = (f"{unreadable} proposed test(s) name no readable base ad, so they cannot be matched to the "
+                       f"request's condition on {ad_id}.")
+            (failures if not met else review).append(message)
+
+
+def ad_key(value):
+    """An ad id compared case- and space-insensitively; None when it is missing, blank or not a string."""
+    return (value.strip().lower() or None) if isinstance(value, str) else None
 
 
 def audit_citations(request, row, source, scopes, deliveries, refs, failures, review):
@@ -504,34 +762,182 @@ def audit_citations(request, row, source, scopes, deliveries, refs, failures, re
         review.append(f"Unrelated or unverified citations: {', '.join(sorted(unrelated))}.")
 
 
-def report(path, requests, rows, traces, dataset, nodes=None, model=None, workers=4):
-    independent = Evidence(dataset)
+def failed_case(trace):
+    return trace.get("status") == "failed"
+
+
+class Evaluation:
+    """The independent evaluator, run as a pipeline beside the planner.
+
+    prefetch(request) starts the semantic extraction, which reads only the request, its brief and the evidence
+    and so can run before the case is planned. submit(request, row, trace) evaluates one published case as soon
+    as it is final: it judges the planner's recorded observations, checkpoints the extraction and audits the
+    row. finish(path) writes the reports in request order once every case is in. The checks are those of a
+    single pass after planning; only their timing changes.
+    """
+
+    def __init__(self, dataset, nodes=None, model=None, workers=4, checkpoint=None, usage=None):
+        self.independent = Evidence(dataset)
+        self.nodes, self.model, self.checkpoint, self.usage = nodes, model, checkpoint, usage
+        # Separate pools: an audit waits on its case's extraction and must never hold the thread it needs.
+        self.extractor = ThreadPoolExecutor(max_workers=workers if model is not None else 1)
+        self.executor = ThreadPoolExecutor(max_workers=workers if model is not None else 1)
+        self.cache = SemanticCache()
+        self.lock = Lock()
+        self.saved = {}
+        self.extractions, self.results = {}, {}
+
+    def load(self, requests):
+        # Semantic extraction is the costly model step; reuse results saved by an interrupted run.
+        self.saved = self.checkpoint.load(requests) if self.checkpoint is not None and self.model is not None else {}
+        if self.saved:
+            LOGGER.info("Reusing %d semantic extraction(s) from checkpoint %s.", len(self.saved), self.checkpoint.path)
+
+    def spent(self):
+        usage = self.model.thread_usage() if self.model is not None else None
+        return usage if isinstance(usage, dict) else {}  # a stand-in model may not count usage
+
+    @staticmethod
+    def key(request):
+        """A request's identity: its case ID and every field, so two different requests never share a slot."""
+        return hashlib.sha256(json.dumps(request, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+    def extract(self, request):
+        """The case's extraction (reused or new) and the model usage of this step; no planner output needed."""
+        if self.model is not None:
+            self.model.reset_thread_usage()
+        case_id = request["case_id"]
+        if case_id in self.saved:
+            return Extraction(**self.saved[case_id]), {}
+        result = extract_case(request, self.independent, self.model, self.cache)
+        return result, self.spent()
+
+    def prefetch(self, request):
+        with self.lock:
+            if self.key(request) not in self.extractions:
+                self.extractions[self.key(request)] = self.extractor.submit(self.extract, request)
+
+    def submit(self, request, row, trace):
+        """Evaluate one final case (replacing any earlier evaluation of it); returns its pending outcome."""
+        self.prefetch(request)
+        with self.lock:
+            future = self.results[self.key(request)] = self.executor.submit(self.evaluate, request, row, trace)
+        return future
+
+    def evaluate(self, request, row, trace):
+        case_id = request["case_id"]
+        details = {"additional_conflict_review": 0}
+        if failed_case(trace):
+            extraction = Extraction()
+            verdict = "FAIL"
+            note = (f"Case processing failed ({trace.get('error_type', 'error')}) after "
+                    f"{trace.get('attempts', 1)} attempt(s); no plan was produced, so the case cannot pass.")
+            if self.nodes is not None:
+                with self.nodes.node(audit, case_id) as node:
+                    node.update(status="FAILED", detail="verdict:FAIL;case_processing_failed")
+            return verdict, note, extraction, details
+        extraction, first = self.extractions[self.key(request)].result()
+        reused = case_id in self.saved
+        earlier = dict(extraction.model_usage) if reused and extraction.model_usage else None
+        changed = not reused
+        if self.model is not None:
+            self.model.reset_thread_usage()
+            digest = inspection_digest(trace)
+            if extraction.creative_digest != digest:
+                # The planner's observations changed (or were never judged): judge them again.
+                extraction.creative_verdicts = creative_verdicts(request, trace, self.independent, self.model)
+                extraction.creative_digest, changed = digest, True
+            second = self.spent()
+            extraction.model_usage = {key: (earlier or {}).get(key, 0) + first.get(key, 0) + second.get(key, 0)
+                                      for key in ("calls", "input_tokens", "output_tokens")}
+        if reused and self.usage is not None:
+            with self.lock:
+                self.usage["results"] = self.usage.get("results", 0) + 1
+                if earlier is None:
+                    self.usage["unrecorded"] = self.usage.get("unrecorded", 0) + 1
+                for key in ("calls", "input_tokens", "output_tokens"):
+                    self.usage[key] = self.usage.get(key, 0) + (earlier or {}).get(key, 0)
+        if changed and self.model is not None and self.checkpoint is not None and extraction.semantic_available:
+            self.checkpoint.append(request, asdict(extraction))
+        if self.nodes is None:
+            verdict, note = audit(request, row, trace, self.independent, extraction, details)
+        else:
+            with self.nodes.node(audit, case_id) as node:
+                verdict, note = audit(request, row, trace, self.independent, extraction, details)
+                node["status"] = {"PASS": "SUCCEEDED", "REVIEW": "REVIEW", "FAIL": "FAILED"}[verdict]
+                node["detail"] = f"verdict:{verdict}"
+        return verdict, note, extraction, details
+
+    def close(self):
+        for pool in (self.extractor, self.executor):
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    def finish(self, path, requests, pending=None):
+        """Write the verdict table and the extraction reports in request order; return verdict totals.
+        pending, when given, holds each request's outcome in order (requests that repeat a case ID)."""
+        try:
+            outcomes = [future.result() for future in pending] if pending is not None else \
+                [self.results[self.key(request)].result() for request in requests]
+        finally:
+            for pool in (self.executor, self.extractor):
+                pool.shutdown(wait=True)
+        LOGGER.info("Semantic extraction: %d model request(s) for %d case(s); %d case(s) shared an identical "
+                    "request.", self.cache.calls, len(requests), self.cache.hits)
+        return write_reports(path, requests, outcomes)
+
+
+def write_reports(path, requests, outcomes):
     lines = ["# Case evaluation", "", "| Case | Verdict | Reason |", "|---|---|---|"]
     totals, conflicts, extracted = {}, [], []
     unresolved_cases = semantic_cases = conflict_only_reviews = 0
-    with ThreadPoolExecutor(max_workers=workers if model is not None else 1) as executor:
-        extractions = executor.map(lambda request: extract_case(request, independent, model), requests)
-        for request, row, trace, extraction in zip(requests, rows, traces, extractions, strict=True):
-            details = {}
-            if nodes is None:
-                verdict, note = audit(request, row, trace, independent, extraction, details)
-            else:
-                with nodes.node(audit, request["case_id"]) as node:
-                    verdict, note = audit(request, row, trace, independent, extraction, details)
-                    node["status"] = {"PASS": "SUCCEEDED", "REVIEW": "REVIEW", "FAIL": "FAILED"}[verdict]
-                    node["detail"] = f"verdict:{verdict}"
-            totals[verdict] = totals.get(verdict, 0) + 1
-            lines.append(f"| {request['case_id']} | {verdict} | {note.replace('|', '/')} |")
-            semantic_cases += extraction.semantic_available
-            unresolved_cases += bool(extraction.unresolved)
-            conflict_only_reviews += details["additional_conflict_review"]
-            conflicts.extend({"case_id": request["case_id"], "as_of": request["as_of"],
-                              "verdict": verdict, "additional_conflict_review": details["additional_conflict_review"],
-                              **conflict} for conflict in extraction.conflicts)
-            extracted.append({"case_id": request["case_id"], "as_of": request["as_of"],
-                              "semantic_available": extraction.semantic_available, "rules": extraction.rules,
-                              "unresolved": extraction.unresolved})
+    agreement_totals = {"regex_only": 0, "semantic_only": 0, "shared": 0, "conflicts": 0}
+    agreement_cases, agreement_by_kind = {}, {}
+    uncompared_rules = 0
+    for request, (verdict, note, extraction, details) in zip(requests, outcomes, strict=True):
+        totals[verdict] = totals.get(verdict, 0) + 1
+        lines.append(f"| {request['case_id']} | {verdict} | {note.replace('|', '/')} |")
+        semantic_cases += extraction.semantic_available
+        unresolved_cases += bool(extraction.unresolved)
+        conflict_only_reviews += details["additional_conflict_review"]
+        conflicts.extend({"case_id": request["case_id"], "as_of": request["as_of"],
+                          "verdict": verdict, "additional_conflict_review": details["additional_conflict_review"],
+                          **conflict} for conflict in extraction.conflicts)
+        diagnosis = diagnostics(extraction)
+        agreement_cases[diagnosis["status"]] = agreement_cases.get(diagnosis["status"], 0) + 1
+        if diagnosis["status"] == "not_compared":
+            uncompared_rules += sum(diagnosis[key] for key in ("regex_only", "semantic_only", "shared"))
+        else:
+            for key in ("regex_only", "semantic_only", "shared", "conflicts"):
+                agreement_totals[key] += diagnosis[key]
+            for kind, counts in diagnosis["by_kind"].items():
+                for key, value in counts.items():
+                    agreement_by_kind.setdefault(kind, {"regex_only": 0, "semantic_only": 0, "shared": 0})
+                    agreement_by_kind[kind][key] += value
+        extracted.append({"case_id": request["case_id"], "as_of": request["as_of"],
+                          "extraction_diagnostics": diagnosis,
+                          "semantic_available": extraction.semantic_available, "rules": extraction.rules,
+                          "unresolved": extraction.unresolved, "covered": extraction.covered,
+                          "test_conditions": extraction.test_conditions,
+                          "creative_verdicts": extraction.creative_verdicts})
+    compared = sum(agreement_totals.values())
+    agreement = {**agreement_totals, "agreement": agreement_totals["shared"] / compared if compared else None,
+                 "rules_in_uncompared_cases": uncompared_rules,
+                 "cases": dict(sorted(agreement_cases.items())), "by_kind": dict(sorted(agreement_by_kind.items()))}
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    rate = f"{agreement['agreement']:.1%}" if agreement["agreement"] is not None else "n/a"
+    path.with_name("extraction_agreement.md").write_text("\n".join([
+        "# Extraction agreement", "",
+        "Regex and semantic extraction compared from the merged rules without a model call; cases where the "
+        "semantic extractor did not run are not compared. Per-case figures are under extraction_diagnostics in "
+        "extracted_constraints.jsonl.", "",
+        f"- Rules: regex only {agreement['regex_only']}, semantic only {agreement['semantic_only']}, "
+        f"shared {agreement['shared']}; regex-vs-semantic conflicts {agreement['conflicts']}",
+        f"- Agreement (shared / all compared): {rate}",
+        f"- Rules in cases without semantic extraction (not compared): {uncompared_rules}",
+        "- Cases: " + ", ".join(f"{status} {count}" for status, count in agreement["cases"].items()), "",
+        "| Kind | Regex only | Semantic only | Shared |", "|---|---|---|---|",
+        *(f"| {kind} | {c['regex_only']} | {c['semantic_only']} | {c['shared']} |"
+          for kind, c in agreement["by_kind"].items())]) + "\n", encoding="utf-8")
     path.with_name("extraction_conflicts.jsonl").write_text(
         "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in conflicts), encoding="utf-8")
     path.with_name("extracted_constraints.jsonl").write_text(
@@ -551,9 +957,23 @@ def report(path, requests, rows, traces, dataset, nodes=None, model=None, worker
              "semantic_conflict_rate_among_extracted": (
                  len(semantic_conflict_ids) / semantic_cases if semantic_cases else None),
              "additional_review_cases_from_conflicts": conflict_only_reviews,
-             "conflict_induced_review_rate": conflict_only_reviews / denominator}
+             "conflict_induced_review_rate": conflict_only_reviews / denominator,
+             "extraction_agreement": agreement}
     path.with_name("evaluation_stats.json").write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
     return totals
+
+
+def report(path, requests, rows, traces, dataset, nodes=None, model=None, workers=4, checkpoint=None, usage=None):
+    """Evaluate published cases in one call (the standalone evaluator and tests). When usage is a dict, it
+    receives the recorded model usage of extractions reused from the checkpoint (calls, input_tokens,
+    output_tokens, results, unrecorded)."""
+    evaluation = Evaluation(dataset, nodes, model, workers, checkpoint, usage)
+    evaluation.load(requests)
+    for request in requests:
+        evaluation.prefetch(request)
+    pending = [evaluation.submit(request, row, trace) for request, row, trace in zip(requests, rows, traces,
+                                                                                     strict=True)]
+    return evaluation.finish(path, requests, pending)
 
 
 if __name__ == "__main__":
@@ -564,8 +984,14 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, default=Path("output.csv"))
     parser.add_argument("--evaluation-dir", type=Path, default=Path("code/evaluation"))
     parser.add_argument("--semantic", action="store_true", help="Use the configured model for independent extraction.")
-    parser.add_argument("--env-file", type=Path, help="Optional python-dotenv configuration for --semantic.")
+    parser.add_argument("--env-file", type=Path, help="Optional local defaults for --semantic (needs python-dotenv); exported values take precedence.")
     args = parser.parse_args()
+    if args.env_file:
+        from local_env import load_local_env
+        try:
+            load_local_env(args.env_file)
+        except (FileNotFoundError, RuntimeError) as error:
+            parser.exit(2, f"{parser.prog}: error: {error}\n")
     with args.requests.open(newline="", encoding="utf-8") as file:
         requests = list(csv.DictReader(file))
     with args.output.open(newline="", encoding="utf-8") as file:
@@ -576,9 +1002,6 @@ if __name__ == "__main__":
                 row[field] = json.loads(value)
         row["unallocated_budget_usd"] = float(row["unallocated_budget_usd"])
     from models import Model
-    if args.env_file:
-        from dotenv import load_dotenv
-        load_dotenv(args.env_file, override=False)
     model = Model() if args.semantic else None
     if model is not None and not model.configured:
         model = None
