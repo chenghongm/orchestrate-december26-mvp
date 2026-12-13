@@ -600,7 +600,17 @@ class WorkflowSmokeTests(unittest.TestCase):
         with patch("agent.frame", return_value="data:image/jpeg;base64,fixture"), \
                 self.assertLogs("agent", level="WARNING") as logs:
             self.assertIsNone(Planner.inspect_model.__wrapped__(planner, "fixture.mp4", 7200, 11600, "Inspect."))
-        self.assertIn("left 1 of 5 sent frames undescribed", logs.output[0])
+        self.assertIn("1 of 5 sent frames undescribed", logs.output[0])
+        # A timestamp that was not sent, or one sent frame described twice, is not a match either.
+        for name, change, problem in (("unsent time", lambda fs: [*fs, {**fs[0], "timestamp_ms": 99000}], "was not sent"),
+                                      ("twice", lambda fs: [*fs, {**fs[0], "timestamp_ms": fs[0]["timestamp_ms"] + 20}],
+                                       "is described twice")):
+            model.ask.side_effect = lambda prompt, pictures, change=change: {
+                **describe(prompt, pictures), "frames": change(describe(prompt, pictures)["frames"])}
+            with patch("agent.frame", return_value="data:image/jpeg;base64,fixture"), self.subTest(name), \
+                    self.assertLogs("agent", level="WARNING") as logs:
+                self.assertIsNone(Planner.inspect_model.__wrapped__(planner, "fixture.mp4", 7200, 11600, "Inspect."))
+            self.assertIn(problem, logs.output[0])
 
     def test_http_429_retries_are_bounded_without_network(self):
         with patch.dict(os.environ, {
@@ -1429,7 +1439,7 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assert_no_claims(published)
 
     def test_signed_terms_split_into_creative_and_record_backed_clauses(self):
-        from creative_evidence import SIGN_OFF, signed_clauses
+        from creative_evidence import SIGN_OFF, signed_clauses, signed_requirements
         handoff = ("Signed trafficking handoff for both trial variants in this placement. The training-story slot "
                    "needs the forward-facing outdoor running footage with the training caption. A fit-only side "
                    "profile does not satisfy this placement. The approved package uses the delivered ad and its "
@@ -1441,7 +1451,7 @@ class WorkflowSmokeTests(unittest.TestCase):
             "record_backed": ["Signed trafficking handoff for both trial variants in this placement.",
                               "The approved package uses the delivered ad and its associated asset, caption, and "
                               "CTA.", "Apply the limit to the footage that actually played in this placement."],
-            "unchanged": []})
+            "unchanged": [], "review": []})
         # Clearance that names what it covers is a creative condition, not a record statement.
         for text in ("The current price-led slot is cleared only if the starting monthly price is legible.",
                      "The trade-in slot is cleared for the light silver device hero.",
@@ -1454,7 +1464,7 @@ class WorkflowSmokeTests(unittest.TestCase):
                                                         "used in this booking. Check the media as served."}]),
                          {"creative": ["The white SKU cannot be used in this booking."],
                           "record_backed": ["Signed placement sign-off note.", "Check the media as served."],
-                          "unchanged": []})
+                          "unchanged": [], "review": []})
         # A permission and a demand in one sentence: the demand is still checked.
         mixed = signed_clauses("", [{"reason": "Signed placement sign-off note. The blue background may remain, "
                                                "but the price requires clear visibility. An ingredient inset is "
@@ -1462,6 +1472,28 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertEqual(mixed["creative"], ["the price requires clear visibility.", "the flavor label must be legible."])
         self.assertEqual(mixed["record_backed"], ["Signed placement sign-off note.", "The blue background may remain",
                                                   "An ingredient inset is fine"])
+        # A status or keep-as-served statement that shares a clause with a demand is cut where they meet; the
+        # modal of "must stay unchanged" belongs to the keep phrase. A clause no cut can separate stays as review,
+        # which can fail a creative but never pass it.
+        from creative_evidence import cap_for_review, classify_clause
+        self.assertEqual(classify_clause("The offer stays as served and the price must be legible."),
+                         [("unchanged", "The offer stays as served"), ("creative", "the price must be legible.")])
+        self.assertEqual(classify_clause("Rate-card renewal is pending, so the logo must stay visible."),
+                         [("record_backed", "Rate-card renewal is pending"), ("creative", "the logo must stay visible.")])
+        self.assertEqual(classify_clause("The caption and destination must stay unchanged."),
+                         [("unchanged", "The caption and destination must stay unchanged.")])
+        self.assertEqual(classify_clause("Different slot requirements after this report becomes visible."),
+                         [("record_backed", "Different slot requirements after this report becomes visible.")])
+        for text in ("The button must stay as served unless the price is hidden.",
+                     "Rate-card renewal is pending until the price is legible."):
+            with self.subTest(review=text):
+                self.assertEqual(classify_clause(text), [("review", text)])
+                clauses = signed_clauses("", [{"reason": "Signed placement sign-off note. " + text}])
+                self.assertEqual(clauses["review"], [text])
+                self.assertEqual(signed_requirements("", [{"reason": "Signed placement sign-off note. " + text}]),
+                                 [text])
+                self.assertEqual((cap_for_review("passes", [text]), cap_for_review("fails", [text])),
+                                 ("unverified", "fails"))
         # A temporal "while" is part of the condition, not a second clause.
         moving = "The fit placement requires a side-on view of the clip visible while the wearer is moving."
         self.assertEqual(signed_clauses("", [{"reason": "Signed placement sign-off note. " + moving}])["creative"],
@@ -1475,7 +1507,7 @@ class WorkflowSmokeTests(unittest.TestCase):
                                                         "the English body copy. The offer and button stay as served."}]),
                          {"creative": ["The partner signed off only the English body copy."],
                           "record_backed": ["Signed placement sign-off note."],
-                          "unchanged": ["The offer and button stay as served."]})
+                          "unchanged": ["The offer and button stay as served."], "review": []})
         # Only the "placement approval requires" sentence of a question is a term, not the request around it.
         question = ("Which existing ad can we fund, and what exactly should we keep visible? Placement approval "
                     "requires the shipped creative to use the season explainer. Count one eligible open.")
@@ -1537,13 +1569,26 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertIn("In image 1: product: Several case colors.", observation["detail"])
         self.assertIn("In image 2: hand: Hand holding a dark-red case.", observation["detail"])
         self.assertIs(observation["price_visible"], False)
-        # Sending all eight images is not enough: an image the model skips leaves the gallery unchecked.
-        for skipped in (cards[:2], cards[:7], [{**cards[0], "elements": [{"kind": "other",
-                                                                        "description": "Arm B caused the lift"}]},
-                                              *cards[1:]]):
-            model.ask.return_value = {"price_visible": False, "frames": skipped}
-            with self.subTest(described=len(skipped)), self.assertLogs("agent", level="WARNING"):
+        # Sending all eight images is not enough: every image must be described exactly once, and nothing that was
+        # not sent may be described.
+        extra = {"timestamp_ms": None, "elements": [{"kind": "product", "description": "Another case", "text": None}]}
+        for name, frames, problem in (
+                ("two of eight", cards[:2], "6 of 8 sent frames undescribed"),
+                ("seven of eight", cards[:7], "1 of 8 sent frames undescribed"),
+                ("only claim on image 1", [{**cards[0], "elements": [{"kind": "other",
+                                                                      "description": "Arm B caused the lift"}]},
+                                           *cards[1:]], "1 of 8 sent frames undescribed"),
+                ("image 9 of 8", [*cards, {**extra, "image": 9}], "in image 9 was not sent"),
+                ("image 0", [*cards, {**extra, "image": 0}], "in the frame was not sent"),
+                ("unnumbered", [*cards, extra], "in the frame was not sent"),
+                ("string number", [*cards, {**extra, "image": "3"}], "in the frame was not sent"),
+                ("image 3 twice", [*cards, {**extra, "image": 3}], "in image 3 is described twice"),
+                ("duplicate replaces 8", [*cards[:7], {**extra, "image": 7}],
+                 "in image 7 is described twice")):
+            model.ask.return_value = {"price_visible": False, "frames": frames}
+            with self.subTest(name), self.assertLogs("agent", level="WARNING") as logs:
                 self.assertIsNone(Planner.inspect_model.__wrapped__(planner, path, None, None, "Which card?"))
+            self.assertIn(problem, logs.output[0])
         # A single image keeps the plain frame label and the prompt names no gallery.
         single = self.store.ads["ad_63"]["media_path"]
         Planner.inspect_model.__wrapped__(planner, single, None, None, "q")

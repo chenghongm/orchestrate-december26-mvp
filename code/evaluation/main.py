@@ -16,7 +16,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from constraints import booking_economics
-from creative_evidence import approval, playback_windows, reviewed_windows, signed_requirements
+from creative_evidence import approval, cap_for_review, playback_windows, reviewed_windows, signed_requirements
 from evaluation.comparisons import check_comparisons
 from evaluation.creative_check import creative_verdicts, current_limits, inspection_digest
 from evaluation.extraction import BLOCK_RESTATEMENT, SENTENCES, Extraction, diagnostics, extract, merge
@@ -174,7 +174,7 @@ def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reserva
         state = approval(terms, facts if all(facts) else [], ad)
         judged = (creative_verdicts or {}).get(f"{scope_id}|{ad_id}")
         if state not in ("passes", "fails") and judged and judged["status"] in ("passes", "fails"):
-            state = judged["status"]
+            state = cap_for_review(judged["status"], terms)
         if state == "fails":
             c.blockers.append("delivered creative violates signed placement requirements")
         elif state != "passes":

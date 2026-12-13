@@ -12,7 +12,7 @@ from pathlib import Path
 
 from constraints import COMPARISONS, booking_economics, net_value, restriction_matches
 from creative_evidence import (NOTES, SIGN_OFF, approval, playback_windows, representative_times, reviewed_windows,
-                               signed_clauses, window_label)
+                               cap_for_review, signed_clauses, window_label)
 from evidence import latest
 from experiment_design import experiment_design
 from language import copy_language, matches as language_matches
@@ -117,14 +117,30 @@ def screen_element(element):
     return {"kind": element["kind"], "description": description, "text": text}
 
 
+def frame_key(at, image, times, images):
+    """The sent frame a described frame refers to: the matching sent timestamp, or the gallery image number.
+    None when it refers to nothing that was sent (an unsent timestamp, image 0, image 9 of 8, or no number).
+    Without timestamps or a gallery there is one picture, and every frame refers to it.
+    """
+    if times:
+        if not isinstance(at, (int, float)) or isinstance(at, bool):
+            return None
+        nearest = min(times, key=lambda t: abs(at - t))
+        return nearest if abs(at - nearest) <= FRAME_TOLERANCE_MS else None
+    if images > 1:
+        return image if isinstance(image, int) and not isinstance(image, bool) and 1 <= image <= images else None
+    return "single"
+
+
 def screen_observation(result, reference, path, times=(), images=0):
-    """Build an observation from validated frame elements; None if no visual element survives, or if any frame
-    sent (a video timestamp, or a gallery image) is left without a surviving element: an image that was sent but
-    not described has not been checked.
+    """Build an observation from validated frame elements, or None when it cannot stand for what was sent:
+    no visual element survives; a sent frame (video timestamp or gallery image) is left undescribed; a described
+    frame refers to nothing that was sent; or one sent frame is described twice. Each of these means the
+    descriptions cannot be matched one-to-one with the pictures that were checked.
     """
     if not isinstance(result, dict) or not isinstance(result.get("frames"), list):
         return None
-    parts, texts, dropped, described = [], [], 0, set()
+    parts, texts, dropped, seen, problems = [], [], 0, [], []
     for frame_record in result["frames"]:
         if not isinstance(frame_record, dict) or not isinstance(frame_record.get("elements"), list):
             continue
@@ -147,17 +163,20 @@ def screen_observation(result, reference, path, times=(), images=0):
                 texts.append(element["text"])
             kept.append(piece)
         if kept:
+            key = frame_key(at, image, times, images)
+            if key is None:
+                problems.append(f"{label.lower()} was not sent")
+            elif key in seen and key != "single":
+                problems.append(f"{label.lower()} is described twice")
+            seen.append(key)
             parts.append(f"{label}: " + "; ".join(kept) + ".")
-            if label.startswith("At "):
-                described.update(t for t in times if abs(at - t) <= FRAME_TOLERANCE_MS)
-            elif label.startswith("In image "):
-                described.add(image)
     if not parts:
         return None
     expected = set(times) | set(range(1, images + 1) if images > 1 else ())
-    if expected - described:
-        LOGGER.warning("Frame observation for %s left %d of %d sent frames undescribed; treated as unchecked.",
-                       path, len(expected - described), len(expected))
+    if missing := expected - set(seen):
+        problems.append(f"{len(missing)} of {len(expected)} sent frames undescribed")
+    if problems:
+        LOGGER.warning("Frame observation for %s treated as unchecked: %s.", path, "; ".join(problems))
         return None
     price = result.get("price_visible")
     return {"detail": " ".join(parts), "reference": reference, "source_id": path,
@@ -363,7 +382,7 @@ class Planner:
                 ad = self.store.ads[ad_id]
                 limits = self.store.ad_constraints(scope_id, ad_id, cutoff)
                 clauses = signed_clauses(request["question"], limits)
-                requirements = clauses["creative"]
+                requirements = clauses["creative"] + clauses["review"]
                 eligible = not any(reason in candidate["reasons"] for reason in ("NON_CLIENT_AD", "SCOPE_INELIGIBLE"))
                 examined = []
                 for delivery in candidate["deliveries"]:
@@ -384,10 +403,12 @@ class Planner:
                     verdict = approval(requirements, examined, ad)
                     candidate["creative_approval"] = {"status": verdict, "requirements": requirements,
                                                       "record_backed": clauses["record_backed"],
-                                                      "keep_as_served": clauses["unchanged"], "method": "rule"}
+                                                      "keep_as_served": clauses["unchanged"],
+                                                      "review_clauses": clauses["review"], "method": "rule"}
                     if verdict == "unverified" and examined and all(o.get("status") == "verified" for o in examined):
                         judged = self.judge_requirements(requirements, examined, ad)
                         if judged:
+                            judged["status"] = cap_for_review(judged["status"], requirements)
                             verdict = judged["status"]
                             candidate["creative_approval"].update(judged)
                             for observation in examined:
