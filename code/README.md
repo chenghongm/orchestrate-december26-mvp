@@ -8,9 +8,11 @@ python3 code/main.py
 
 When running the extracted solution archive, use `python3 main.py --dataset /path/to/dataset --output output.csv --evaluation-dir evaluation`. The dataset is excluded from the archive.
 
-The API is `main.run(dataset, requests_path, output_path, evaluation_dir, workers=8, case_ids=(), batch_size=50, case_retries=1, resume=True)`. Arguments representing paths are `pathlib.Path` values. The CLI writes the output CSV and produces a scorecard, JSONL traces, and a usage report.
-It prints UTC-timestamped progress and warnings to stdout as they occur and mirrors them to `model_api_run.log` in the evaluation directory. The same directory contains `model_api_error.log` with warnings, errors, and run summaries. Both files identify the test type and report case completion, evaluator verdicts, and API response counts and rates. For a successful run, the final stdout line is the JSON summary. Both log files are replaced on each CLI invocation in that directory. For each workflow node, both stdout and the runtime log show `NODE START` and `NODE END` with the actual Python function name (`node`), qualified function path (`function`), node ID, scope (run, case, or interpretation group), UTC timestamp, and status. End events include duration in milliseconds. The same events are appended as they occur to `node_trace.jsonl` in the evaluation directory. A START without an END identifies work still running or interrupted before completion.
-On exit, the CLI prints a function timing leaderboard and writes `node_summary.csv` in the evaluation directory. It combines completed node invocations by qualified function name, descending by cumulative duration, with calls, total, mean, maximum, succeeded, failed, and other outcomes. Other covers statuses such as skipped, fallback, and review. Parallel and nested durations overlap, so totals do not measure exclusive CPU time or overall wall time. While cases are pending, a UTC heartbeat every 15 seconds reports completed cases, interpreted request groups, and model HTTP activity. Case failures and API retries are logged when detected. To independently regenerate the scorecard from the written CSV and traces, run `python3 code/evaluation/main.py`.
+API: `main.run(dataset, requests_path, output_path, evaluation_dir, workers=8, case_ids=(), batch_size=50, case_retries=1, resume=True)`, with `pathlib.Path` arguments. The steps and output files are in the workflow below.
+
+- Logs: progress goes to stdout and `model_api_run.log`, and warnings and errors go to `model_api_error.log`. Both are replaced on each run. The last stdout line is the JSON summary.
+- Nodes: every step logs `NODE START` / `NODE END` (function, scope, status, duration) to `node_trace.jsonl`. `node_summary.csv` totals them by function; parallel durations overlap.
+- Re-score a written CSV without planning: `python3 code/evaluation/main.py`.
 
 ## Workflow
 
