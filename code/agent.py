@@ -9,21 +9,22 @@ from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 
-from constraints import booking_economics, net_value, restriction_matches
+from constraints import COMPARISONS, booking_economics, net_value, restriction_matches
 from creative_evidence import (NOTES, SIGN_OFF, approval, playback_windows, representative_times, reviewed_windows,
                                signed_requirements, window_label)
 from evidence import latest
 from experiment_design import experiment_design
 from language import copy_language, matches as language_matches
 from models import frame
-from planning_context import check_peer, design_test, peer_extracts
+from planning_context import check_peer, design_test, peer_extracts, test_condition
 
 
 @lru_cache(maxsize=16000)
 def meets_limit(value, status, operator, limit):
     if status != "confirmed" or value is None:
         return None
-    return {"<=": value <= limit, ">=": value >= limit, "=": value == limit}[operator]
+    compare = COMPARISONS.get(operator)
+    return compare(value, limit) if compare else None
 
 
 # A signed booking that can only be bought whole, at its quoted price.
@@ -569,8 +570,53 @@ class Planner:
             else:
                 node.update(status="SKIPPED", detail="no_creative_request_or_candidate")
         test_pending = False
+        condition = test_condition(question)
         with self.nodes.node(self.test, request["case_id"]) as node:
-            if intent["test"] and allocations:
+            if condition:
+                # The request allows a follow-up test for one named ad, and only under a condition on its current
+                # (eligible) cohort. Other funded ads do not stand in for it, and a pending count is not zero.
+                ad_id = condition["ad_id"]
+                cohort = [c for c in candidates if c["ad_id"] == ad_id
+                          and not {"NON_CLIENT_AD", "SCOPE_INELIGIBLE"} & set(c["reasons"])]
+                reports = [r for c in cohort for r in c["metrics"]["outcomes"] if r]
+                for report in reports:
+                    cite(report["report_id"], f"{report['event']} for {ad_id}: count {report['count']}; "
+                                              f"reported {report['reported_on']}; settles {report['settles_on'] or 'n/a'}.")
+                counts = [c["metrics"]["count"] for c in cohort]
+                if condition["requires_settled_count"] is None:
+                    reason, met = "The request's condition for this test cannot be checked from the records.", None
+                elif not cohort or any(count is None for count in counts):
+                    reason, met = (f"The settled count for {ad_id}'s current cohort is not established at the "
+                                   f"{request['as_of']} cutoff (the outcome report is pending), so the condition "
+                                   "is not met yet."), False
+                elif sum(counts) != condition["requires_settled_count"]:
+                    reason, met = (f"{ad_id}'s current cohort has a settled count of {sum(counts)}, not zero, so "
+                                   "the request does not allow the follow-up test."), False
+                else:
+                    reason, met = None, True
+                if met:
+                    candidate = min(cohort, key=lambda c: c["scope_id"])
+                    target = {"ad_variant_id": ad_id, "scope": {"scope_id": candidate["scope_id"]}}
+                    seen = observation if observation and observation.get("source_id") in (
+                        self.store.ads[ad_id]["media_path"], ad_id) else None
+                    comparison, test_pending = self.test(request, target, remaining, seen, self.store,
+                                                         scope_by_id[target["scope"]["scope_id"]], deliveries,
+                                                         intent.get("test_change"))
+                    comparison["condition"] = {**condition, "met": True,
+                                               "source_ids": [r["report_id"] for r in reports]}
+                    ad = self.store.ads[ad_id]
+                    cite(ad_id, f"Test control caption: {ad['ad_copy']}. CTA: {ad['cta']}.")
+                    comparisons.append(comparison)
+                    if test_pending:
+                        node.update(status="REVIEW", detail="test_feasibility_unresolved")
+                else:
+                    comparisons.append({"status": "not_proposed", "comparison_id": None, "base_ad_variant_id": ad_id,
+                                        "condition": {**condition, "met": met}, "reason": reason,
+                                        "source_ids": [request["case_id"], *(r["report_id"] for r in reports)]})
+                    test_pending = met is None
+                    node.update(status="REVIEW" if met is None else "SKIPPED",
+                                detail="test_condition_unverifiable" if met is None else "test_condition_not_met")
+            elif intent["test"] and allocations:
                 target = next((a for a in allocations if re.search(
                     r"\btest slot in\s+" + re.escape(scope_by_id[a["scope"]["scope_id"]]["region"] or "")
                     + r"\b", question, re.I)), allocations[0])

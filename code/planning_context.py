@@ -117,6 +117,25 @@ def assess_quote(quote, remaining, deadline):
 COMPETITORS = re.compile(r"\b(?:competitors?|competing|rivals?|similar (?:compan(?:y|ies)|brands?)|other brands?)\b", re.I)
 
 
+# "Recommend a follow-up creative test for ad_46 only if the current cohort has a settled count of zero."
+FOLLOW_UP_TEST = re.compile(r"\b(?:recommend|propose|plan|run)\s+(?:a\s+|any\s+|the\s+)?(?:follow[- ]up\s+)?"
+                            r"(?:[\w-]+\s+){0,2}test\s+for\s+(ad_\d+)\s+only\s+(?:if|when|while)\b([^.!?]*)", re.I)
+ZERO_SETTLED = re.compile(r"\bsettled\s+(?:confirmed\s+)?(?:outcome\s+)?count\s+(?:of|is)\s+(?:zero|0)\b", re.I)
+
+
+def test_condition(question):
+    """A follow-up test the request allows for one ad only under a condition, or None.
+
+    requires_settled_count is 0 for "only if ... settled count of zero"; None when the condition is not one
+    the planner can check, in which case no test is proposed and the case goes to review.
+    """
+    found = FOLLOW_UP_TEST.search(question)
+    if not found:
+        return None
+    return {"ad_id": found[1].lower(), "source_text": found[0].strip(),
+            "requires_settled_count": 0 if ZERO_SETTLED.search(found[2]) else None}
+
+
 def plain(text):
     return re.sub(r"[’'`]", "", text or "").casefold()
 

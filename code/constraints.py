@@ -36,6 +36,11 @@ def rule_constraints(text):
                    "values": [ad_or_scope], "source_text": sentence}
 
 
+# Numeric comparisons a request may state; the same set the evaluator accepts.
+COMPARISONS = {"<": lambda a, b: a < b, "<=": lambda a, b: a <= b, ">": lambda a, b: a > b,
+               ">=": lambda a, b: a >= b, "=": lambda a, b: a == b, "!=": lambda a, b: a != b}
+
+
 def canonical_constraint(item):
     if not isinstance(item, dict) or not isinstance(item.get("source_text"), str):
         return None
@@ -50,10 +55,17 @@ def canonical_constraint(item):
             metric, unit, operator = (item.get(key) for key in ("metric", "unit", "operator"))
             if not isinstance(metric, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", metric):
                 return None
-            if unit not in ("percent", "count") or operator not in ("<=", ">=", "="):
+            if unit not in ("percent", "count") or operator not in COMPARISONS:
                 return None
-            result.update(metric=metric, unit=unit, operator="<=" if unit == "count" and
-                          operator == "=" and limit == 0 else operator)
+            if unit == "count" and limit == int(limit):
+                # Whole counts: a strict bound is the next whole number inclusive, as the evaluator reads it.
+                if operator == ">":
+                    operator, limit = ">=", int(limit) + 1
+                elif operator == "<" and limit > 0:
+                    operator, limit = "<=", int(limit) - 1
+                elif operator == "=" and limit == 0:
+                    operator = "<="
+            result.update(metric=metric, unit=unit, operator=operator)
         if (kind != "metric_limit" or result["unit"] == "count") and limit != int(limit):
             return None
         result["limit"] = limit

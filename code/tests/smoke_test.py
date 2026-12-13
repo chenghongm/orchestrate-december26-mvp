@@ -5,6 +5,7 @@ from importlib.util import find_spec
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -955,14 +956,70 @@ class WorkflowSmokeTests(unittest.TestCase):
         from decimal import Decimal
         extraction = Extraction(test_conditions=[{"ad_id": "ad_9", "requires_settled_count": 0,
                                                   "source_id": "case_1", "source_text": "..."}])
-        row = {"comparisons_json": [{"status": "proposed", "base_ad_variant_id": "ad_9"}]}
-        for count, outcome in ((0, None), (4, "settled count is 4"), (None, "Cannot verify the settled count")):
+
+        def run(count, proposed_for, ineligible_count=7):
             failures, review = [], []
-            candidate = Candidate("scope_1", "ad_9", Decimal(100), count=count)
-            check_test_conditions(extraction, {("scope_1", "ad_9"): candidate}, row, failures, review)
-            with self.subTest(count=count):
-                self.assertEqual(failures + review, [] if outcome is None else [next(
-                    message for message in failures + review if outcome in message)])
+            candidates = {("scope_1", "ad_9"): Candidate("scope_1", "ad_9", Decimal(100), count=count),
+                          # Another region's older cohort is not the current one and is not counted.
+                          ("scope_2", "ad_9"): Candidate("scope_2", "ad_9", Decimal(100), count=ineligible_count)}
+            row = {"comparisons_json": [{"status": "proposed", "base_ad_variant_id": ad} for ad in proposed_for]}
+            check_test_conditions(extraction, candidates, row, failures, review, {"scope_1"})
+            return failures, review
+
+        for count, proposed_for, failure, note in (
+            (0, ["ad_9"], None, None),
+            (4, ["ad_9"], "settled count is 4", None),
+            (None, ["ad_9"], "not established at the cutoff", None),  # pending is not zero
+            (0, [], "but none was proposed for it", None),
+            (None, [], None, None),
+            (None, ["ad_10"], "a test was proposed for ad_10 instead", None),  # funded ad must not stand in
+            (0, ["ad_9", "ad_10"], None, "a test was proposed for ad_10 instead"),
+        ):
+            failures, review = run(count, proposed_for)
+            with self.subTest(count=count, proposed_for=proposed_for):
+                self.assertEqual(len(failures), int(failure is not None), failures)
+                if failure:
+                    self.assertIn(failure, failures[0])
+                self.assertEqual(len(review), int(note is not None), review)
+                if note:
+                    self.assertIn(note, review[0])
+
+    def test_conditional_follow_up_test_is_proposed_only_when_the_condition_holds(self):
+        met = ("case_55", "case_109", "case_119", "case_124", "case_168", "case_172", "case_281", "case_482",
+               "case_571", "case_578")
+        pending = ("case_83", "case_210", "case_232", "case_235", "case_260", "case_263", "case_366", "case_406",
+                   "case_432", "case_525")
+        for case_id in met + pending:
+            request, row, trace = self.plan_offline(case_id)
+            ad_id = re.search(r"test for (ad_\d+) only if", request["question"])[1]
+            tests = row["comparisons_json"]
+            with self.subTest(case_id=case_id):
+                self.assertEqual([(c["status"], c["base_ad_variant_id"]) for c in tests],
+                                 [("proposed" if case_id in met else "not_proposed", ad_id)])
+                if case_id in pending:
+                    self.assertIn("not established", tests[0]["reason"])
+                self.assertEqual(audit(request, row, trace, self.store, extract_case(request, self.store))[0],
+                                 "PASS")
+        # case_55: the eligible Northeast cohort settled at zero (outcome-report_1661); the ineligible West Coast
+        # cohort's 10 outcomes do not count. case_83: the zero is reported only after the cutoff.
+        request, row, trace = self.plan_offline("case_55")
+        self.assertEqual(row["comparisons_json"][0]["condition"]["source_ids"], ["outcome-report_1661"])
+        extraction = extract_case(request, self.store)
+        substitute = deepcopy(row)
+        substitute["comparisons_json"][0]["base_ad_variant_id"] = "ad_47"
+        verdict, detail = audit(request, substitute, trace, self.store, extraction)
+        self.assertEqual(verdict, "FAIL")
+        self.assertIn("none was proposed for it", detail)
+        request, row, trace = self.plan_offline("case_83")
+        extraction = extract_case(request, self.store)
+        for ad_id, message in (("ad_75", "not established at the cutoff"), ("ad_76", "proposed for ad_76 instead")):
+            changed = deepcopy(row)
+            changed["comparisons_json"] = [{"status": "proposed", "comparison_id": None, "base_ad_variant_id": ad_id,
+                                            "scope": {"scope_id": "scope_356"}, "source_ids": [request["case_id"]]}]
+            verdict, detail = audit(request, changed, trace, self.store, extraction)
+            with self.subTest(proposed_for=ad_id):
+                self.assertEqual(verdict, "FAIL", detail)
+                self.assertIn(message, detail)
 
     def test_usage_report_names_provider_and_pricing_basis(self):
         from types import SimpleNamespace
@@ -1348,6 +1405,47 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertEqual(diagnostics(Extraction(semantic_available=True))["status"], "both_empty")
         self.assertEqual(diagnostics(Extraction(semantic_available=True, rules=[
             rule("metric_limit", "regex", "semantic")]))["status"], "full")
+
+    def test_planner_and_evaluator_accept_the_same_comparison_operators(self):
+        from decimal import Decimal
+        from constraints import canonical_constraint
+        from evaluation.extraction import canonical_number
+        from evaluation.main import OPERATORS
+        self.assertEqual(set(OPERATORS), {"<", "<=", ">", ">=", "=", "!="})
+        for operator in OPERATORS:
+            for value, limit in ((4, 5), (5, 5), (6, 5)):
+                with self.subTest(operator=operator, value=value):
+                    self.assertEqual(meets_limit(value, "confirmed", operator, limit),
+                                     OPERATORS[operator](value, limit))
+            percent = canonical_constraint({"kind": "metric_limit", "source_text": "q", "metric": "refund_rate",
+                                            "unit": "percent", "operator": operator, "limit": 5})
+            self.assertEqual((percent["operator"], percent["limit"]), (operator, 5))  # strict stays strict
+            count = canonical_constraint({"kind": "metric_limit", "source_text": "q", "metric": "misroutes",
+                                          "unit": "count", "operator": operator, "limit": 3})
+            expected = canonical_number(Decimal(3), operator, "count")
+            with self.subTest(count_operator=operator):
+                self.assertEqual((count["limit"], count["operator"]), expected)
+        self.assertIsNone(canonical_constraint({"kind": "metric_limit", "source_text": "q", "metric": "r",
+                                                "unit": "percent", "operator": "=<", "limit": 5}))
+        self.assertIsNone(meets_limit(4, "confirmed", "=<", 5))
+        self.assertIsNone(meets_limit(4, "pending", "<", 5))
+        # A strict limit from the model reaches the planner's check: exactly 5% fails "below 5%".
+        model = Mock(configured=False)
+        model.ask.return_value = None
+        request = select_requests(self.dataset / "marketing_requests.csv", ("case_41",))[0]
+        intent = interpret(model, request)
+        strict = canonical_constraint({"kind": "metric_limit", "source_text": request["question"],
+                                       "metric": request["secondary_metric"], "unit": "percent", "operator": "<",
+                                       "limit": 0})
+        intent["constraints"] = [{**strict, "source": "question"}]
+        planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "strict.jsonl"))
+        row, _ = planner.analyze(request, intent)
+        checks = [extra for metric in row["decision_metrics_json"] for extra in metric.get("additional_metrics", [])
+                  if extra["operator"] == "<"]
+        self.assertTrue(checks)
+        self.assertTrue(all(check["meets_limit"] is not True for check in checks if check["value"] is not None
+                            and check["value"] >= 0))
+        self.assertEqual(row["allocations_json"], [])
 
     def test_full_run_csv_and_review_coverage(self):
         summary, rows, directory = self.execute("scored", "marketing_requests.csv")

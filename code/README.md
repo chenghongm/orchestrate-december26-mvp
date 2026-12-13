@@ -184,6 +184,7 @@ Rules that are easy to get wrong:
 
 - An attribution claim needs a causal verb. "Alone" and "solely" only strengthen one, and "attributed install" or "attribution window" are measurement terms.
 - "Test drive" and reviews of a finished A/B report do not request a new test.
+- "Recommend a follow-up test for ad_X only if the current cohort has a settled count of zero": the test is proposed for ad_X, and only when ad_X's cohort in the eligible scopes has a settled zero at the cutoff. A pending report is not zero, another region's cohort does not count, and a funded ad does not stand in. Otherwise the comparison is `not_proposed` with the reason and the cited report. The evaluator fails a proposal made without the condition, a missing proposal when it holds, and a substitute ad's test.
 - A model judgement of creative counts only if every quote it relies on appears in the recorded observations or copy.
 - Frame observations are structured: the model returns typed elements per frame (`kind` from a fixed list, a short `description`, verbatim on-screen `text`), and the published description is built from those fields only. Descriptions with quotation marks, effects, causes, results or judgements, and any field that refers to the experiment itself (arms, treatment or control), are dropped; nothing is kept if no element survives. `price_visible` is true, false (no price in any frame) or unknown.
 - The vision prompt gets only the creative elements the request names, not the request's decision wording.

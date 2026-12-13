@@ -461,7 +461,8 @@ def audit(request, row, trace, source, extraction=None, diagnostics=None):
 
     audit_citations(request, row, source, scopes, deliveries, refs, failures, review)
     check_comparisons(request, row, source, scopes, deliveries, rules, evaluate_candidate, failures, review)
-    check_test_conditions(extraction, candidates, row, failures, review)
+    check_test_conditions(extraction, candidates, row, failures, review,
+                          {scope["scope_id"] for scope in scopes if scope["eligible"]})
     if block_rule:
         check_blocks(request, source, candidates, funded, slot_limit, failures, review)
     if trace.get("test_feasibility_unresolved"):
@@ -638,19 +639,33 @@ def check_test_quote(request, row, source, failures, review):
     return checked
 
 
-def check_test_conditions(extraction, candidates, row, failures, review):
-    """A request may allow a follow-up test for an ad only while its settled count is zero."""
-    proposed = {c.get("base_ad_variant_id") for c in row["comparisons_json"] if c.get("status") == "proposed"}
+def check_test_conditions(extraction, candidates, row, failures, review, eligible_scopes=None):
+    """A request may allow a follow-up test for one ad only while its current cohort's settled count is zero.
+
+    The current cohort is the ad's deliveries in eligible case scopes; a pending report is not a zero count.
+    """
+    proposed = [c for c in row["comparisons_json"] if c.get("status") == "proposed"]
     for condition in extraction.test_conditions:
         ad_id = condition["ad_id"]
-        if ad_id not in proposed:
-            continue
-        counts = [c.count for c in candidates.values() if c.ad_id == ad_id]
-        if not counts or any(count is None for count in counts):
-            review.append(f"Cannot verify the settled count that conditions the proposed test for {ad_id}.")
-        elif sum(counts) != condition["requires_settled_count"]:
+        counts = [c.count for c in candidates.values() if c.ad_id == ad_id
+                  and (eligible_scopes is None or c.scope_id in eligible_scopes)]
+        established = bool(counts) and all(count is not None for count in counts)
+        met = established and sum(counts) == condition["requires_settled_count"]
+        named = [c for c in proposed if c.get("base_ad_variant_id") == ad_id]
+        others = sorted({c.get("base_ad_variant_id") for c in proposed} - {ad_id})
+        if named and not established:
+            failures.append(f"A follow-up test for {ad_id} was proposed although its settled count is not "
+                            "established at the cutoff; the request allows one only at a settled count of zero.")
+        elif named and not met:
             failures.append(f"A follow-up test for {ad_id} was proposed although its settled count is "
                             f"{sum(counts)}; the request allows one only at zero.")
+        elif met and not named:
+            failures.append(f"{ad_id}'s current cohort has a settled count of zero, which is the request's "
+                            "condition for a follow-up test, but none was proposed for it.")
+        if others:
+            message = (f"The request conditions the follow-up test on {ad_id}; a test was proposed for "
+                       f"{', '.join(others)} instead.")
+            (failures if not met else review).append(message)
 
 
 def audit_citations(request, row, source, scopes, deliveries, refs, failures, review):
