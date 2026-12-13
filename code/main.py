@@ -12,6 +12,7 @@ from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 from agent import Planner
 from checkpoint import EXTRACTION_FILES, PLANNER_FILES, Checkpoint, fingerprint
@@ -37,24 +38,63 @@ def rate(numerator, denominator):
     return f"{100 * numerator / denominator:.1f}%" if denominator else "N/A"
 
 
+# Known API hosts and the provider that operates them. Another host is reported generically,
+# without its address, so that private gateway URLs stay out of the submission.
+PROVIDERS = {
+    "api.openai.com": "OpenAI", "openrouter.ai": "OpenRouter", "api.anthropic.com": "Anthropic",
+    "generativelanguage.googleapis.com": "Google", "api.deepseek.com": "DeepSeek",
+    "api.mistral.ai": "Mistral AI", "api.groq.com": "Groq", "api.together.xyz": "Together AI",
+    "api.fireworks.ai": "Fireworks AI", "localhost": "Local server", "127.0.0.1": "Local server",
+}
+
+
+def provider_name(base_url):
+    host = (urlparse(base_url).hostname or "").lower()
+    if host in PROVIDERS:
+        return PROVIDERS[host]
+    if host.endswith(".openai.azure.com"):
+        return "Azure OpenAI"
+    return "OpenAI-compatible endpoint (custom host)"
+
+
+def price(name):
+    value = os.getenv(name)
+    try:
+        return float(value) if value and value.strip() else None
+    except ValueError:
+        raise ValueError(f"{name} must be a number of USD per million tokens.") from None
+
+
 def usage_report(path, model, count):
     prompts = sum(x.get("prompt_tokens", 0) for x in model.usage)
     completions = sum(x.get("completion_tokens", 0) for x in model.usage)
-    rates = [os.getenv("ORCHESTRATE_INPUT_USD_PER_MILLION"), os.getenv("ORCHESTRATE_OUTPUT_USD_PER_MILLION")]
-    total = 0 if not model.usage else (prompts * float(rates[0]) + completions * float(rates[1])) / 1e6 if all(rates) else None
+    input_price, output_price = price("ORCHESTRATE_INPUT_USD_PER_MILLION"), price("ORCHESTRATE_OUTPUT_USD_PER_MILLION")
+    priced = input_price is not None and output_price is not None
+    total = (prompts * input_price + completions * output_price) / 1e6 if priced else None
     availability = ("Not configured. Local fallback; missing " + ", ".join(model.missing_settings)
                     if model.missing_settings else
                     "Disabled during run: " + model.disabled if model.disabled else "Configured")
-    cost = "Unavailable (set both model price environment variables)." if total is None else f"${total:.6f} (${total / count:.6f} per request)"
+    if model.configured:
+        provider = f"Provider: {provider_name(model.url)}\n\nModel: {model.name}\n\n"
+    else:
+        provider = "Provider: None (local rules)\n\nModel: None\n\n"
+    if priced:
+        pricing = (f"Pricing basis: ${input_price:g} per million input tokens; "
+                   f"${output_price:g} per million output tokens.\n\n"
+                   f"Cost formula: (input tokens x ${input_price:g} + output tokens x ${output_price:g}) / 1,000,000. "
+                   "Cached-input discounts are not applied, so this is an upper estimate.\n\n")
+        cost = f"${total:.6f} (${total / count:.6f} per request)"
+    else:
+        pricing = "Pricing basis: Unavailable (set ORCHESTRATE_INPUT_USD_PER_MILLION and ORCHESTRATE_OUTPUT_USD_PER_MILLION).\n\n"
+        cost = "Unavailable."
     path.write_text(
-        f"# Usage report\n\nRequests: {count}\n\n"
-        f"Provider/model: {('OpenAI-compatible / ' + model.name) if model.configured else 'None (local rules)'}\n\n"
+        f"# Usage report\n\nRequests: {count}\n\n{provider}"
         f"API availability: {availability}\n\n"
         f"Completed model calls: {len(model.usage)}\n\n"
         f"Recorded call failures: {len(model.errors)}\n\n"
         f"Input tokens: {prompts}\n\nOutput tokens: {completions}\n\n"
         f"Total tokens: {prompts + completions} ({(prompts + completions) / count:.2f} per request)\n\n"
-        f"Estimated cost: {cost}\n", encoding="utf-8")
+        f"{pricing}Estimated cost: {cost}\n", encoding="utf-8")
 
 
 def select_requests(requests_path, case_ids=(), sample_size=None, selection=None, seed=None):
@@ -130,6 +170,8 @@ def run_workflow(dataset, requests_path, output_path, evaluation_dir, workers, c
                  batch_size=DEFAULT_BATCH_SIZE, case_retries=DEFAULT_CASE_RETRIES, resume=True):
     if batch_size < 1 or case_retries < 0:
         raise ValueError("Batch size must be positive and case retries must not be negative.")
+    for name in ("ORCHESTRATE_INPUT_USD_PER_MILLION", "ORCHESTRATE_OUTPUT_USD_PER_MILLION"):
+        price(name)  # Reject a malformed price before any model call is made.
     with nodes.node(select_requests) as node:
         requests = select_requests(requests_path, case_ids)
         ids = [r["case_id"] for r in requests]

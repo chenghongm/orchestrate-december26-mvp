@@ -2,7 +2,9 @@
 
 Requests: 500
 
-Provider/model: OpenAI-compatible / gpt-6.2-sol
+Provider: OpenAI
+
+Model: gpt-6.2-sol
 
 API availability: Configured
 
@@ -16,4 +18,8 @@ Output tokens: 127622
 
 Total tokens: 317884 (635.77 per request)
 
-Estimated cost: Unavailable (set both model price environment variables).
+Pricing basis: $2 per million input tokens; $10 per million output tokens.
+
+Cost formula: (input tokens x $2 + output tokens x $10) / 1,000,000. Cached-input discounts are not applied, so this is an upper estimate.
+
+Estimated cost: $1.656744 ($0.003313 per request)

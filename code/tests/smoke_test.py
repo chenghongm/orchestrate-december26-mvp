@@ -842,6 +842,30 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertEqual(fresh["resumed_cases"], 0)
         self.assertEqual(sorted(calls), sorted(ids))
 
+    def test_usage_report_names_provider_and_pricing_basis(self):
+        from types import SimpleNamespace
+        from main import provider_name, usage_report
+        self.assertEqual(provider_name("https://api.openai.com/v1"), "OpenAI")
+        self.assertEqual(provider_name("https://gateway.internal.example/v1"),
+                         "OpenAI-compatible endpoint (custom host)")
+        model = SimpleNamespace(usage=[{"prompt_tokens": 1_000_000, "completion_tokens": 100_000}, {}],
+                                errors=[], missing_settings=(), disabled=None, configured=True,
+                                name="model-x", url="https://api.openai.com/v1")
+        path = self.work / "usage_report.md"
+        with patch.dict(os.environ, {"ORCHESTRATE_INPUT_USD_PER_MILLION": "2",
+                                     "ORCHESTRATE_OUTPUT_USD_PER_MILLION": "10"}):
+            usage_report(path, model, 4)
+        text = path.read_text()
+        for expected in ("Provider: OpenAI", "Model: model-x", "Completed model calls: 2",
+                         "Pricing basis: $2 per million input tokens; $10 per million output tokens.",
+                         "Estimated cost: $3.000000 ($0.750000 per request)"):
+            self.assertIn(expected, text)
+        self.assertNotIn("api.openai.com", text)
+        with patch.dict(os.environ, {"ORCHESTRATE_INPUT_USD_PER_MILLION": "two"}):
+            with self.assertRaisesRegex(ValueError, "USD per million tokens"):
+                run(self.dataset, self.dataset / "marketing_requests.csv", self.work / "bad-price" / "o.csv",
+                    self.work / "bad-price", case_ids=("case_37",))
+
     def test_checkpoint_skips_torn_lines_and_other_contexts(self):
         from checkpoint import Checkpoint
         path = self.work / "checkpoint-unit" / "cases.jsonl"
