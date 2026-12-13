@@ -122,35 +122,70 @@ stdout 输出 JSON 摘要 + 节点耗时排行；更新 runs/latest-run.json；�
 
 ## Resuming, failures and batching
 
-Each finished case is appended to `.checkpoint/cases.jsonl` in the evaluation directory as soon as it completes. Rerun the same command after an interruption or a failed run: cases whose request, dataset version, planner code and model settings are unchanged are reused and not planned again, and only the rest are processed. Semantic extractions made by the evaluator are saved the same way in `.checkpoint/extractions.jsonl`. A case that finished while one of its model calls failed is written to the CSV but not checkpointed, so the next run plans it again. Pass `--fresh` to discard the checkpoint and plan every case again. Subset runs without `--evaluation-dir` use a new directory each time, so pass the same `--evaluation-dir` to resume one. Keep `.checkpoint/` out of `code.zip`.
+| Situation | What happens |
+|---|---|
+| Rerun after an interruption or failure | Cases with the same request, dataset version, planner code and model settings are reused from `.checkpoint/` |
+| A case finished but one of its model calls failed | Written to the CSV, not checkpointed, planned again next run |
+| A case still fails after `--case-retries` | Placeholder row (no allocation, full budget retained), FAIL verdict, exit status 3 |
+| `--fresh` | Discard the checkpoint and plan every case again |
+| Subset run | Uses a new directory each time; pass the same `--evaluation-dir` to resume it |
 
-A case that raises an error is retried within the run (`--case-retries`, default 1). If it still fails, the run continues and writes a placeholder row for it that allocates nothing and retains the full budget. The evaluator gives that case a FAIL verdict, the CLI exits with status 3, and the next run retries only the failed cases.
-
-Requests are planned in batches of `--batch-size` cases (default 50). The evidence tables are read from SQLite in chunks of 5,000 rows, and the lookup indexes and dataset version hash are built one chunk at a time. The indexes themselves remain in memory.
+Keep `.checkpoint/` out of `code.zip`. Evidence indexes stay in memory once built.
 
 ## Model configuration
 
-The default run uses Python rules only. Configure an OpenAI-compatible endpoint by populating `OPENAI_API_KEY`, `ORCHESTRATE_MODEL`, and optionally `OPENAI_BASE_URL`. For image-capable endpoints, install FFmpeg to enable bounded MP4 frame inspection when a relevant time range is available. `ORCHESTRATE_TEXT_CONCURRENCY` and `ORCHESTRATE_VISION_CONCURRENCY` control model concurrency. Set `ORCHESTRATE_INPUT_USD_PER_MILLION` and `ORCHESTRATE_OUTPUT_USD_PER_MILLION` to the model's token prices to calculate costs. usage_report.md names the provider (from the `OPENAI_BASE_URL` host; a custom host is not printed), the model, the pricing basis and the cost formula. All prompt tokens are billed at the input price, so the cost is an upper estimate when the provider discounts cached input. The authenticated path may produce different interpretations and creative suggestions between runs.
+| Variable | Purpose |
+|---|---|
+| `OPENAI_API_KEY`, `ORCHESTRATE_MODEL` | Enable the model; leave blank for Python rules only |
+| `OPENAI_BASE_URL` | Optional OpenAI-compatible endpoint |
+| `ORCHESTRATE_TEXT_CONCURRENCY`, `ORCHESTRATE_VISION_CONCURRENCY` | Concurrent text and image calls |
+| `ORCHESTRATE_INPUT_USD_PER_MILLION`, `ORCHESTRATE_OUTPUT_USD_PER_MILLION` | Token prices for usage_report.md |
+
+- Install FFmpeg for MP4 frame inspection on image-capable endpoints.
+- The cost is an upper estimate: every prompt token is billed at the input price, with no cached-input discount.
+- A custom endpoint host is not printed in the report.
+- Model runs can differ between runs in interpretations and creative wording.
 
 ## Evidence and evaluation
 
-The planner joins case scopes, deliveries, and selected report snapshots. Every comparison keeps its arms separate and uses summed counts where the selected report definitions and windows are compatible. Retrieval and metric computation are cached separately. Exact duplicate requests share interpretation work while decisions and citations retain their original case IDs. Allocation uses observed efficiency as a constant marginal return approximation and available capacity is converted using historical cost per outcome. A signed indivisible booking (an ad limit quoted as a full block price with no partial placement) is bought whole at its signed price or not at all. Blocks are ranked by projected whole outcomes, floor(block price x historical qualifying outcomes / historical spend), and the projection is published as the candidate's forecast.
+Verdicts: **FAIL** = a verified violation · **REVIEW** = missing evidence or an unresolved requirement · **PASS** = the evidence supports the decision.
 
-The evaluator reconstructs candidates from the request, brief, and cutoff-eligible evidence. It checks funded metrics, fulfillment capacity, whether any retained budget could have been used, and whether a feasible alternative dominates a funded placement. It assigns FAIL to verified violations, REVIEW to missing evidence or unresolved requirements, and PASS when the available evidence supports the decision. Creative sign-off, unfamiliar natural-language restrictions, and comparisons with uncertain measurement overlap may require review.
+Key calculations:
 
-Wording that is not a rollout constraint is accounted for instead of sent to review: the brief's Primary metric and Qualifying outcome entries and request sentences that define how an audited rate is computed are measurement definitions, checked through the reports' own measurement definitions. "Book at most one complete block at its signed amount" is verified against the current signed indivisible booking records, including which block projects the most whole outcomes. Sentences that name the request's own secondary limit in words, such as "check the returns ceiling", with no number and no other obligation, restate the structured threshold the audit already applies. A condition on a follow-up test, such as a settled count of zero, is checked against the proposed tests. Holding budget from a candidate without settled outcome or safety evidence is treated as justified. These items are listed under `covered` and `test_conditions` in extracted_constraints.jsonl.
+```
+allocation         observed cost per outcome is treated as constant per extra dollar;
+                   capacity in outcomes is converted to dollars at that cost
+signed block       projected outcomes = floor(block price × historical outcomes / historical spend)
+                   bought whole at the signed price, or not at all
+test cost          2 × media per arm + one-time setup   (or the slot's quoted total)
+test result date   start + ceil(required per arm / assigned per day) + review days
+test slot          largest slot that fits budget left after rollout, capacity, and result deadline
+```
 
-The evaluator checks the relevance, arms, findings, and attribution of cutoff-eligible comparisons. Only causal verbs count as an attribution claim; "alone" or "solely" strengthen a claim but do not make one, and "attributed install" or "attribution window" are measurement terms. A separate semantic extraction runs when a model is configured. The standalone evaluator defaults to offline operation. Pass --semantic and optionally --env-file .env to enable model extraction. Python merges equivalent rules and retains disagreements for review. The run directory includes extracted_constraints.jsonl, extraction_conflicts.jsonl, and evaluation_stats.json alongside the existing case verdict table. The conflict-only review count compares the verdict to a Python-only replay using the regex fallback plus undisputed rules.
+The evaluator does not treat these as unresolved rollout rules; it checks them instead:
 
-A proposed test is priced from the current signed limit record for the tested ad and scope when one quotes the slot: both arms' media plus any one-time setup (or a slot's total), compared with the budget left after the rollout. The result date is the quoted start date plus full delivery days (recipients required per arm divided by the daily assignment rate, rounded up) plus the quoted review days, compared with the result date the request names, or the decision deadline when it names none. Available recipients per arm must cover the requirement. When a record quotes several mutually exclusive slots, the largest slot that fits all three is chosen; when none fits, `needed_to_run` lists the budget, recipients or days each slot lacks. The evaluator rechecks this independently: the cited record must be the current one, every figure must appear in it, the deadline must appear in the request, and cost, result date and slot choice are recomputed. Signed quote wording in a test sentence is then not sent to review as a rollout rule. "Test drive" outcomes and reviews of a finished A/B report do not request a new test.
+- the brief's Primary metric and Qualifying outcome entries, and rate definitions (measurement definitions)
+- "book at most one complete block at its signed amount" (signed block records)
+- the secondary limit restated in words with no number (structured threshold)
+- conditions on a follow-up test, such as a settled count of zero (proposed tests)
+- signed test quote wording in a test sentence (the cited quote is recomputed)
+- holding budget from a candidate with no settled outcome or safety evidence (justified)
 
-A request for a new creative ("a brief for one new still-image ad", "if design creates a new still") gets a production brief: format, scene, headline, copy, CTA and the client or peer detail it borrows, with its source IDs. Peer ads of the same campaign are retrieved when the request names the peer brand. Signed placement conditions for the target placement are carried verbatim under `must_keep`. Without a model the brief keeps only exact catalog facts and leaves the scene empty. When no placement is funded, the creative recommendation targets the best eligible candidate, states that it is not funded and recommends no spend; when its visual cannot be verified, the recommendation is limited to copy and CTA and marked `visual_status: unverified`. For completed comparisons whose arms differ in caption language, a language check compares each arm's copy language (by script and stopwords) with its audience language setting.
+Rules that are easy to get wrong:
 
-When a signed creative condition cannot be settled by rules and every examined frame observation is verified, a model may judge it; the judgement counts only if every quote it relies on appears in the recorded observations or catalog copy. The evaluator asks its own question of the model, accepts planner observations only when they cover exactly the cutoff-eligible playback windows of the delivered asset, and applies the same grounding rule.
+- An attribution claim needs a causal verb. "Alone" and "solely" only strengthen one, and "attributed install" or "attribution window" are measurement terms.
+- "Test drive" and reviews of a finished A/B report do not request a new test.
+- A model judgement of creative counts only if every quote it relies on appears in the recorded observations or copy.
 
-Creative screening runs before allocation where signed placement terms or the requested comparison depend on the asset. Video inspection uses the delivery's reported playback windows and multiple timestamped frames. Existing offline observations for exact windows are matched to the asset checksum. Missing windows, unpublished source evidence, and unresolved visual approval conditions are recorded explicitly. Comparison attribution follows the delivered asset, caption, CTA, scopes, and recorded assignment.
+Standalone evaluator:
 
-Run the independently annotated semantic fixtures with python3 code/tests/semantic_fixtures.py. Add --env-file .env to test the configured semantic extractor against the same expected requirements.
+```sh
+python3 code/evaluation/main.py                                 # offline: rules only
+python3 code/evaluation/main.py --semantic --env-file .env      # adds model extraction
+python3 code/tests/semantic_fixtures.py [--env-file .env]       # annotated extraction fixtures
+```
+
+The conflict-only review count in `evaluation_stats.json` compares each verdict with a rules-only replay.
 
 ## Quick case runs
 
