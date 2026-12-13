@@ -24,6 +24,10 @@ The evaluator reconstructs candidates from the request, brief, and cutoff-eligib
 
 The evaluator checks the relevance, arms, findings, and attribution of cutoff-eligible comparisons. A separate semantic extraction runs when a model is configured. The standalone evaluator defaults to offline operation. Pass --semantic and optionally --env-file .env to enable model extraction. Python merges equivalent rules and retains disagreements for review. The run directory includes extracted_constraints.jsonl, extraction_conflicts.jsonl, and evaluation_stats.json alongside the existing case verdict table. The conflict-only review count compares the verdict to a Python-only replay using the regex fallback plus undisputed rules.
 
+Creative screening runs before allocation where signed placement terms or the requested comparison depend on the asset. Video inspection uses the delivery's reported playback windows and multiple timestamped frames. Existing offline observations for exact windows are matched to the asset checksum. Missing windows, unpublished source evidence, and unresolved visual approval conditions are recorded explicitly. Comparison attribution follows the delivered asset, caption, CTA, scopes, and recorded assignment.
+
+Run the independently annotated semantic fixtures with python3 code/tests/semantic_fixtures.py. Add --env-file .env to test the configured semantic extractor against the same expected requirements.
+
 ## Quick case runs
 
 Choose one mode from the repository root. Add `--env-file .env` to use the local model settings.

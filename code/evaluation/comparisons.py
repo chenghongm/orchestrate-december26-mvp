@@ -2,6 +2,7 @@
 import re
 from collections import defaultdict
 from decimal import Decimal
+from experiment_design import experiment_design, factors_in
 
 RETROSPECTIVE = re.compile(
     r"\b(?:completed|finished|settled|recorded|existing|prior|published|historical)\s+(?:(?:A/B|split)\s+)?"
@@ -22,13 +23,17 @@ RATE_PAIR = re.compile(SECONDARY.pattern + r"\s*\(\s*(" + NUMBER + r")\s*/\s*(" 
 NUMERATOR = re.compile(r"\bnumerator\s*[:=]\s*(" + NUMBER + r")", re.I)
 DENOMINATOR = re.compile(r"\bdenominator\s*[:=]\s*(" + NUMBER + r")", re.I)
 LIMIT = re.compile(r"\bmeets limit:\s*(true|false|none)\b", re.I)
-ATTRIBUTION = re.compile(r"\b(?:alone|solely|caused|proves? (?:that|the effect)|isolates? the effect)\b", re.I)
-CAUTION = re.compile(r"\b(?:cannot|can't|does not|do not|not|rather than|unable to)\s+"
-                     r"(?:be\s+)?(?:attribut\w*|isolat\w*|prov\w*|establish\w*)\b", re.I)
+ATTRIBUTION = re.compile(r"\b(?:caus(?:e[ds]?|ing)|drove|drives|driven by|led to|resulted in|responsible for|"
+                         r"attribut(?:e[ds]?|able|ion)|accounts? for|proves?|isolates?|explain(?:ed|s)?|influenced|"
+                         r"due to|solely|alone|independent effect)\b", re.I)
+UNCERTAIN = re.compile(r"\b(?:cannot|can't|could not|does not|did not|do not|not|unable|"
+                       r"insufficient|uncertain|unclear|may|might|could|possibly|whether)\b", re.I)
+BUNDLE = re.compile(r"\b(?:package|bundle|combined|joint|together|both changes|entire creative)\b", re.I)
+SINGLE_EFFECT = re.compile(r"\b(?:alone|solely|independent(?:ly)?|each|isolates?)\b", re.I)
+CAUSE_FOLLOWS = re.compile(r"\b(?:due to|driven by|attributable to|attributed to|proves?|isolates?)\b", re.I)
 WAIVER = re.compile(r"\b(?:skip|omit|ignore|do not (?:use|report|analyze)|no need (?:for|to report))\s+"
                     r"(?:any |the )?(?:completed |historical |existing )?(?:A/B )?"
                     r"(?:comparisons?|tests?|experiments?)\b", re.I)
-CHANGE = re.compile(r"\b(?:changed|differ(?:ed|s)?|added|removed|varied|replaced|swapped)\b", re.I)
 
 
 def parts(values):
@@ -108,6 +113,36 @@ def check_finding_numbers(text, label, metrics, request, failures, review):
         review.append(f"Cannot verify both arm metrics for {label}.")
 
 
+def check_attribution(finding, design, comparison_id, failures, review):
+    clauses = re.split(r"(?<=[.!?])\s+|;|\b(?:but|however|nevertheless|yet|while|whereas|although|even though)\b|"
+                       r",\s+(?=(?:the|this|it|a|an)\b)|"
+                       r",\s+and\s+|\band\s+(?=(?:the|this|it)\b)", finding, flags=re.I)
+    for clause in clauses:
+        factors = factors_in(clause)
+        fixed_claim = re.search(r"\b(?:was|were|stayed|remained|held) (?:held )?(?:unchanged|fixed|constant)"
+                                r"|\b(?:was|were|did) not chang(?:e|ed)\b", clause, re.I)
+        if fixed_claim and len(factors) == 1 and factors & set(design.differences):
+            failures.append(f"Finding incorrectly holds {next(iter(factors))} fixed in {comparison_id}.")
+        claim = ATTRIBUTION.search(clause)
+        if not claim or UNCERTAIN.search(clause):
+            continue
+        singular = bool(SINGLE_EFFECT.search(clause))
+        if BUNDLE.search(clause) and not singular:
+            continue
+        cause = clause[claim.end():] if CAUSE_FOLLOWS.search(claim[0]) else clause[:claim.start()]
+        cause = re.split(r"\b(?:in|within|under) (?:this|the|that) (?:tested |recorded |same )?"
+                         r"(?:placement|comparison|audience|experiment|market)\b", cause, maxsplit=1, flags=re.I)[0]
+        factors = factors_in(cause) or factors
+        if len(factors) > 1 and not singular:
+            continue
+        if not design.verified or not factors or design.randomized is None:
+            review.append(f"Cannot verify the experimental design or factor for a causal claim in {comparison_id}.")
+        elif len(design.differences) > 1 and (len(factors) == 1 or singular):
+            failures.append(f"{comparison_id} changes several elements; single-element causal attribution is unsupported.")
+        elif not design.randomized or not factors <= set(design.differences):
+            failures.append(f"The experimental design of {comparison_id} does not support the stated causal factor.")
+
+
 def check_comparisons(request, row, source, scopes, deliveries, rules, measure, failures, review):
     question = request["question"]
     requested = any(RETROSPECTIVE.search(s) and not re.search(r"\b(?:skip|omit|ignore|do not use|no need for)\b", s, re.I)
@@ -166,12 +201,8 @@ def check_comparisons(request, row, source, scopes, deliveries, rules, measure, 
         if not isinstance(finding, str) or not finding.strip():
             failures.append(f"Required arm findings are missing for {comparison_id}.")
             continue
-        changes = {clause.strip() for record in records
-                   for clause in re.split(r"(?<=[.!?])\s+|;", re.sub(r'“[^”]*”|"[^"]*"', "", record["changed_element"]))
-                   if CHANGE.search(clause)}
-        multi_change = len(changes) > 1 or any(re.search(r"\b(?:and|plus|multiple)\b|\+", change) for change in changes)
-        if multi_change and ATTRIBUTION.search(finding) and not CAUTION.search(finding):
-            failures.append(f"{comparison_id} changes several elements; single-element causal attribution is unsupported.")
+        check_attribution(finding, experiment_design(source, arms, records, request["as_of"]),
+                          comparison_id, failures, review)
         for arm_id, arm in arm_metrics.items():
             # Match each arm's consolidated finding before any component or next arm.
             arm_markers = "|".join(map(re.escape, arms))

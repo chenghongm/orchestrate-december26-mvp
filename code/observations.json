@@ -4,5 +4,43 @@
     "reference": "00:03–00:04",
     "detail": "At 3.5 seconds, the frame shows a person holding a phone and the text “Order ahead in the app.”",
     "proposed_change": "Open with the phone shot and the on-screen line “Order ahead in the app.”"
+  },
+  "media/att/bring-your-phone-video-1001434886017838.mp4": {
+    "sha256": "ec49adf55a0bb8fd3909f1a644a63b9ef5e7ff88ba9f06535c49ca80f28147a0",
+    "windows": [
+      {
+        "start_ms": 1700,
+        "end_ms": 5400,
+        "frame_ms": [
+          1850,
+          2400,
+          3600,
+          4850,
+          5250
+        ],
+        "detail": "At 1.850, 2.400 and 3.600s the frames show “Same phones. New plan.” The 4.850 and 5.250s frames show a stack of phones. No price appears in the reviewed frames.",
+        "visible_text": [
+          "Same phones. New plan."
+        ],
+        "price_visible": false
+      },
+      {
+        "start_ms": 7200,
+        "end_ms": 11600,
+        "frame_ms": [
+          7350,
+          7900,
+          9450,
+          10950,
+          11450
+        ],
+        "detail": "The 7.350s frame introduces an AT&T Unlimited starting-price card. From the 7.900s sample the card shows $25/mo per line; the 9.450, 10.950 and 11.450s samples also show “for 4 lines.”",
+        "visible_text": [
+          "AT&T unlimited starting at",
+          "for 4 lines"
+        ],
+        "price_visible": true
+      }
+    ]
   }
 }

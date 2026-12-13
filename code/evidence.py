@@ -38,6 +38,7 @@ def latest(rows, cutoff, date="reported_on"):
 
 class Evidence:
     def __init__(self, path):
+        self.dataset = path
         tables = {}
         for table in TABLES:
             uri = (path / f"{table}.sqlite").resolve().as_uri()
@@ -46,6 +47,7 @@ class Evidence:
                 tables[table] = [dict(row) for row in connection.execute(f"SELECT * FROM {table}")]
         self.version = digest(tables)
         self.scopes = index(tables["case_scopes"], "case_id")
+        self.scope_by_id = {row["scope_id"]: row for row in tables["case_scopes"]}
         self.ads = {ad["ad_id"]: ad for ad in tables["ads"]}
         self.deliveries = index(tables["delivery_report"], "scope_id")
         self.delivery = {row["delivery_id"]: row for row in tables["delivery_report"]}
