@@ -29,6 +29,9 @@ class Model:
         self.url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
         self.usage = []
         self.errors = []
+        # Optional append-only call ledger: one line per completed or failed call, kept across runs.
+        self.ledger = None
+        self.run_id = None
         self.lock = Lock()
         self.thread_state = local()
         self.attempts = 0
@@ -56,6 +59,16 @@ class Model:
     def progress(self):
         with self.lock:
             return self.attempts, self.in_flight, len(self.usage), len(self.errors)
+
+    def _record(self, entry):
+        if self.ledger is None:
+            return
+        line = json.dumps({"run": self.run_id, "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                           "model": self.name, **entry}) + "\n"
+        with self.lock:
+            self.ledger.parent.mkdir(parents=True, exist_ok=True)
+            with self.ledger.open("a", encoding="utf-8") as file:
+                file.write(line)
 
     def reset_thread_errors(self):
         self.thread_state.errors = 0
@@ -104,6 +117,7 @@ class Model:
         self._note_thread_error()
         with self.lock:
             self.errors.append({"category": category, "attempts": attempts})
+        self._record({"failed": category, "attempts": attempts})
         LOGGER.warning("Model API call failed: reason=%s attempts=%d. Continuing without this model result.",
                        category, attempts)
 
@@ -129,6 +143,8 @@ class Model:
                     usage = response.get("usage") or {}
                     with self.lock:
                         self.usage.append(usage)
+                    self._record({"input_tokens": usage.get("prompt_tokens", 0) or 0,
+                                  "output_tokens": usage.get("completion_tokens", 0) or 0})
                     mine = getattr(self.thread_state, "usage", None)
                     if mine is not None:
                         mine["calls"] += 1

@@ -578,8 +578,9 @@ class WorkflowSmokeTests(unittest.TestCase):
     def test_video_model_fallback_samples_representative_frames_inside_the_cut(self):
         model = Mock()
         model.configured = True
-        model.ask.return_value = {"detail": "Text is visible on the sampled frames.",
-                                  "visible_text": ["A visible line"], "price_visible": False}
+        model.ask.return_value = {"frames": [{"timestamp_ms": 8000, "elements": [
+            {"kind": "caption", "description": "white caption at the bottom", "text": "A visible line"}]}],
+            "price_visible": False}
         planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "frame-sampling.jsonl"))
         with patch("agent.frame", return_value="data:image/jpeg;base64,fixture") as read_frame:
             observation = planner.inspect_model("fixture.mp4", 7200, 11600, "Inspect the delivered window.")
@@ -1244,37 +1245,109 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertIn("- Reused from checkpoint (5 results): 5 calls, 3800 input + 380 output tokens, $0.011400", text)
         self.assertIn("1 reused result(s) were saved before usage was recorded", text)
         self.assertIn("Estimated cost: $0.011700 ($0.002925 per request)", text)
+        self.assertIn("They exclude work that produced no reused result", text)
 
-    def test_frame_descriptions_keep_only_visible_facts(self):
+    def test_call_ledger_keeps_interrupted_and_discarded_calls(self):
+        import io
+        from main import usage_report
+        ledger = self.work / "ledger" / "usage_ledger.jsonl"
+        body = {"choices": [{"message": {"content": "{}"}}], "usage": {"prompt_tokens": 100, "completion_tokens": 10}}
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "offline-test-placeholder", "ORCHESTRATE_MODEL": "mock-model",
+                                     "ORCHESTRATE_INPUT_USD_PER_MILLION": "2",
+                                     "ORCHESTRATE_OUTPUT_USD_PER_MILLION": "10"}):
+            for run in ("interrupted-run", "final-run"):
+                model = Model()
+                model.ledger, model.run_id = ledger, run
+                with patch("models.urlopen") as transport:
+                    transport.return_value.__enter__.return_value = io.BytesIO(json.dumps(body).encode())
+                    model.ask("one call")
+            with patch("models.urlopen", side_effect=ConnectionResetError()), patch("models.time.sleep"), \
+                    self.assertLogs("models", level="WARNING"):
+                model.ask("fails")
+            entries = [json.loads(line) for line in ledger.read_text().splitlines()]
+            self.assertEqual([(e["run"], e.get("failed")) for e in entries],
+                             [("interrupted-run", None), ("final-run", None), ("final-run", "transport_or_response")])
+            self.assertNotIn("offline-test-placeholder", ledger.read_text())
+            path = self.work / "usage-ledger.md"
+            usage_report(path, model, 1, None, ledger)
+        text = path.read_text()
+        self.assertIn("Completed model calls: 1", text)  # this process
+        self.assertIn("2 run(s) since", text)
+        self.assertIn("including interrupted and discarded work: 2 completed calls, 1 failed calls, "
+                      "200 input + 20 output tokens, $0.000600", text)
+
+    CLAIMS = ("Arm B caused the improvement.", "The treatment reduced acquisition costs by 40%.")
+
+    def claim_laden_frames(self):
+        """A vision answer that slips each claim in as a description, as on-screen text, and fully quoted."""
+        elements = [{"kind": "product", "description": "a phone resting on a wooden table", "text": None},
+                    {"kind": "cta_button", "description": "green button", "text": "Reduce your bill by 40%"}]
+        for claim in self.CLAIMS:
+            elements += [{"kind": "other", "description": claim, "text": None},
+                         {"kind": "caption", "description": None, "text": claim},
+                         {"kind": "other", "description": f"“{claim}”", "text": None},
+                         {"kind": "text", "description": None, "text": f"“{claim}”"},
+                         {"kind": "headline", "description": f'"{claim}"', "text": f'"{claim}"'}]
+        return {"frames": [{"timestamp_ms": 1200, "elements": elements}], "price_visible": False}
+
+    def assert_no_claims(self, text):
+        for claim in self.CLAIMS:
+            for fragment in (claim, claim.rstrip("."), "caused the improvement", "reduced acquisition costs"):
+                self.assertNotIn(fragment, text)
+
+    def test_frame_observations_are_structured_and_exclude_claims(self):
         from agent import combine_price_visible, screen_observation
-        answer = {"detail": "The card reads “Trace changes by provider and model.” No CTA is visible. "
-                            "No current sign-off or demo attendance records were supplied, so slot eligibility "
-                            "cannot be verified. This version should go live and will help conversions.",
-                  "visible_text": ["Trace changes by provider and model.", 7], "price_visible": "no"}
-        seen = screen_observation(answer, "image", "media/x.jpg")
-        self.assertEqual(seen["detail"], "The card reads “Trace changes by provider and model.” No CTA is visible.")
-        self.assertEqual((seen["screened_claims"], seen["visible_text"], seen["price_visible"]),
-                         (2, ["Trace changes by provider and model."], None))
-        # Quoted on-screen text may use any word: "Eligible" here is what the frame shows.
-        kept = screen_observation({"detail": "The banner reads “Eligible for the Van Grant”."}, "image", "x")
-        self.assertEqual(kept["screened_claims"], 0)
-        for answer in ({"detail": "The A/B test shows arm B performs better."}, {"detail": None}, ["detail"], None):
+        seen = screen_observation(self.claim_laden_frames(), "image", "media/x.jpg")
+        self.assertEqual(seen["detail"], "At 1.200s: product: a phone resting on a wooden table; cta button: green "
+                                         "button (on-screen text “Reduce your bill by 40%”).")
+        self.assertEqual(seen["visible_text"], ["Reduce your bill by 40%"])  # real ad copy is kept as text
+        self.assertEqual((seen["screened_claims"], seen["price_visible"]), (10, False))
+        self.assert_no_claims(json.dumps(seen, ensure_ascii=False))
+        # Free text or untyped elements are not observations; nothing survives -> no observation.
+        for answer in ({"detail": "A phone on a table."}, {"frames": [{"elements": [{"kind": "verdict",
+                                                                                      "description": "a phone"}]}]},
+                       {"frames": [{"elements": [{"kind": "other", "description": self.CLAIMS[0]}]}]}, None):
             with self.subTest(answer=answer):
                 self.assertIsNone(screen_observation(answer, "image", "x"))
-        # price_visible: any price seen -> True; no price in every frame -> False; otherwise unknown.
         self.assertEqual([combine_price_visible(v) for v in ([False, False], [False, True], [False, None], [])],
                          [False, True, None, None])
+
+    def test_claims_in_frame_observations_never_reach_final_findings(self):
+        # case_48 compares two image ads without a curated review, so the model describes the frames.
+        frames = self.claim_laden_frames()
         model = Mock(configured=True)
-        planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "vision.jsonl"))
-        model.ask.return_value = {"detail": "A hand holds a red case. No price is shown.", "visible_text": [],
-                                  "price_visible": False}
-        # Call past the method's cache so the mocked answer is used.
-        observation = Planner.inspect_model.__wrapped__(planner, "media/ramp/ai-cost-ownership-2699190287187759.jpg",
-                                                        None, None, "Check the artwork and CTA.")
-        self.assertIs(observation["price_visible"], False)
-        prompt = model.ask.call_args[0][0]
-        self.assertNotIn("Check the artwork and CTA.", prompt)
-        self.assertIn("artwork, cta", prompt)
+        model.ask.side_effect = lambda prompt, pictures=(): frames if pictures else None
+        planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "vision-claims.jsonl"))
+        request = select_requests(self.dataset / "marketing_requests.csv", ("case_48",))[0]
+        row, trace = planner.analyze(request, interpret(model, request))
+        prompts = [call.args[0] for call in model.ask.call_args_list if len(call.args) > 1 and call.args[1]]
+        self.assertTrue(prompts)
+        self.assertTrue(all(request["question"] not in prompt for prompt in prompts))
+        published = json.dumps({**row, "trace": trace}, ensure_ascii=False)
+        self.assertIn("a phone resting on a wooden table", published)
+        self.assert_no_claims(published)
+
+    def test_extraction_agreement_diagnostics_are_deterministic(self):
+        from evaluation.extraction import Extraction, diagnostics
+
+        def rule(kind, *extractors):
+            return {"kind": kind, "sources": [{"extractor": e, "source_text": "q", "source_id": "case_1"}
+                                              for e in extractors]}
+        extraction = Extraction(semantic_available=True, rules=[
+            rule("metric_limit", "regex", "semantic"), rule("metric_limit", "semantic"),
+            rule("allocation_restriction", "regex")],
+            conflicts=[{"conflict_type": "semantic_vs_regex"}, {"conflict_type": "regex_vs_regex"}])
+        first = diagnostics(extraction)
+        self.assertEqual(first, diagnostics(extraction))
+        self.assertEqual({k: first[k] for k in ("regex_only", "semantic_only", "shared", "conflicts",
+                                                "same_extractor_conflicts", "agreement", "status")},
+                         {"regex_only": 1, "semantic_only": 1, "shared": 1, "conflicts": 1,
+                          "same_extractor_conflicts": 1, "agreement": 0.25, "status": "partial"})
+        self.assertEqual(first["by_kind"]["metric_limit"], {"regex_only": 0, "semantic_only": 1, "shared": 1})
+        self.assertEqual(diagnostics(Extraction(rules=[rule("metric_limit", "regex")]))["status"], "not_compared")
+        self.assertEqual(diagnostics(Extraction(semantic_available=True))["status"], "both_empty")
+        self.assertEqual(diagnostics(Extraction(semantic_available=True, rules=[
+            rule("metric_limit", "regex", "semantic")]))["status"], "full")
 
     def test_full_run_csv_and_review_coverage(self):
         summary, rows, directory = self.execute("scored", "marketing_requests.csv")

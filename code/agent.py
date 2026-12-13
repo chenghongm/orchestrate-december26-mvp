@@ -78,35 +78,72 @@ def location_excluded(region, question):
         r"(?:exclude|do not fund|no budget for)\s+" + name, question, re.I))
 
 
-# A frame description may state only what is seen. Sentences that judge eligibility, records, approvals,
-# performance or spending are not observations and are removed before the description is used anywhere.
-NON_VISUAL = re.compile(
-    r"\b(?:eligib\w*|sign[- ]?off|approv\w*|record(?:s|ed)?|supplied|provided material|attendance|"
-    r"cannot be (?:verified|determined|established|confirmed)|not (?:verifi|establish|determin)\w*|"
-    r"recommend\w*|should|suggest\w*|launch\w*|go live|fund\w*|budget|allocat\w*|spend (?:more|less)|"
-    r"A/B|experiment\w*|test results?|perform\w*|outperform\w*|convert\w*|conversion|winner|"
-    r"more effective|likely to|will (?:help|increase|improve|drive))\b", re.I)
-QUOTED = re.compile(r"“[^”]*”|\"[^\"]*\"|‘[^’]*’")
+# Frame observations are structured: the model lists typed visual elements, and the published description is
+# built from those fields alone. There is no free-text channel for findings, so a claim can enter only as an
+# element, where it is checked against what an element may contain.
+ELEMENT_KINDS = ("person", "hand", "product", "packaging", "logo", "headline", "caption", "text", "cta_button",
+                 "price", "background", "layout", "graphic", "other")
+MAX_DESCRIPTION_WORDS = 15
+# References to the experiment itself (arms, treatment or control cells) are never something a frame shows.
+EXPERIMENT_REFERENCE = re.compile(
+    r"\b(?:arm|variant|cell)\s+[a-z0-9]\b|\b(?:treatment|control)\s+(?:arm|group|cell|version)\b|\bA/B\b|"
+    r"\bholdout\b|\bthe (?:treatment|control|variant)\b(?=\s+\w+(?:ed|s)\b)", re.I)
+# A depiction names what is seen; it does not state an effect, a cause, a comparison of results or a verdict.
+EFFECT_CLAIM = re.compile(
+    r"%|\b(?:caus\w*|drove|driv\w+|led to|result\w* in|because|due to|attribut\w*|reduc\w*|increas\w*|"
+    r"improv\w*|lower\w*|rais\w*|boost\w*|outperform\w*|perform\w*|convert\w*|conversion|eligib\w*|"
+    r"approv\w*|sign[- ]?off|record(?:s|ed)?|recommend\w*|should|launch\w*|fund\w*|budget|better|worse)\b", re.I)
+QUOTES = re.compile(r"[“”\"‘’]")
+
+
+def screen_element(element):
+    """A typed visual element with only depiction and verbatim on-screen text, or None if it carries a claim."""
+    if not isinstance(element, dict) or element.get("kind") not in ELEMENT_KINDS:
+        return None
+    description, text = element.get("description"), element.get("text")
+    description = description.strip() if isinstance(description, str) and description.strip() else None
+    text = text.strip() if isinstance(text, str) and text.strip() else None
+    if description and (len(description.split()) > MAX_DESCRIPTION_WORDS or QUOTES.search(description)
+                        or EFFECT_CLAIM.search(description) or EXPERIMENT_REFERENCE.search(description)):
+        return None
+    if text and EXPERIMENT_REFERENCE.search(text):
+        return None
+    if not description and not text:
+        return None
+    return {"kind": element["kind"], "description": description, "text": text}
 
 
 def screen_observation(result, reference, path):
-    """Keep a model frame description only as visible facts, with typed fields; None if nothing visual remains."""
-    if not isinstance(result, dict) or not isinstance(result.get("detail"), str):
+    """Build an observation from validated frame elements; None if no visual element survives."""
+    if not isinstance(result, dict) or not isinstance(result.get("frames"), list):
         return None
-    kept, screened = [], 0
-    for sentence in re.split(r"(?<=[.!?])\s+", result["detail"].strip()):
-        # Quoted on-screen text may contain any word; judge only the describer's own words.
-        if NON_VISUAL.search(QUOTED.sub("", sentence)):
-            screened += 1
-        elif sentence:
-            kept.append(sentence)
-    if not kept:
+    parts, texts, dropped = [], [], 0
+    for frame_record in result["frames"]:
+        if not isinstance(frame_record, dict) or not isinstance(frame_record.get("elements"), list):
+            continue
+        at = frame_record.get("timestamp_ms")
+        label = f"At {at / 1000:.3f}s" if isinstance(at, (int, float)) and not isinstance(at, bool) else "In the frame"
+        kept = []
+        for raw in frame_record["elements"]:
+            element = screen_element(raw)
+            if element is None:
+                dropped += 1
+                continue
+            piece = element["kind"].replace("_", " ")
+            if element["description"]:
+                piece += f": {element['description']}"
+            if element["text"]:
+                piece += f" (on-screen text “{element['text']}”)"
+                texts.append(element["text"])
+            kept.append(piece)
+        if kept:
+            parts.append(f"{label}: " + "; ".join(kept) + ".")
+    if not parts:
         return None
-    text = result.get("visible_text")
     price = result.get("price_visible")
-    return {"detail": " ".join(kept), "reference": reference, "source_id": path,
-            "visible_text": [v for v in text if isinstance(v, str) and v.strip()] if isinstance(text, list) else [],
-            "price_visible": price if isinstance(price, bool) else None, "screened_claims": screened}
+    return {"detail": " ".join(parts), "reference": reference, "source_id": path,
+            "visible_text": list(dict.fromkeys(texts)), "price_visible": price if isinstance(price, bool) else None,
+            "screened_claims": dropped}
 
 
 def combine_price_visible(values):
@@ -764,14 +801,15 @@ class Planner:
                 reference = "image"
         except (OSError, subprocess.SubprocessError):
             return None
-        result = self.model.ask("Describe only what is visible in the supplied frames: scenes, people, products, "
-                                "layout, colors and exact on-screen text, with the timestamp of each fact. Do not "
-                                "infer audio, unsampled frames, eligibility, approvals, records, performance or "
-                                "recommendations. JSON: detail (string or null), visible_text (strings), "
-                                "price_visible (true if an actual price is readable, false if the frames show none, "
-                                "null if you cannot tell). "
-                                f"Frame timestamps in order (ms): {times}. Elements the reviewer cares about: "
-                                f"{focus_terms(question)}", pictures)
+        result = self.model.ask(
+            "List what is visible in each supplied frame as structured elements. Return JSON: frames, a list of "
+            "{timestamp_ms, elements}; each element is {kind, description, text}. kind is one of "
+            + ", ".join(ELEMENT_KINDS) + ". description is a short depiction of what is seen (at most "
+            f"{MAX_DESCRIPTION_WORDS} words, no quotation marks, no effects, causes, results or judgements). text is "
+            "the exact on-screen text of that element, or null. Also return price_visible: true if an actual price "
+            "is readable, false if the frames show none, null if you cannot tell. Do not infer audio, unsampled "
+            f"frames, eligibility, approvals, records, performance or recommendations. Frame timestamps in order "
+            f"(ms): {times}. Elements the reviewer cares about: {focus_terms(question)}", pictures)
         return screen_observation(result, reference, path)
 
     def creative(self, allocation, observation, question, funded=True, reasons=(), peers=(), metrics=None,

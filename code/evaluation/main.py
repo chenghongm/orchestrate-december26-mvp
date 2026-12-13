@@ -19,7 +19,7 @@ from constraints import booking_economics
 from creative_evidence import approval, playback_windows, reviewed_windows, signed_requirements
 from evaluation.comparisons import check_comparisons
 from evaluation.creative_check import creative_verdicts, current_limits, inspection_digest
-from evaluation.extraction import BLOCK_RESTATEMENT, SENTENCES, Extraction, extract, merge
+from evaluation.extraction import BLOCK_RESTATEMENT, SENTENCES, Extraction, diagnostics, extract, merge
 from evidence import Evidence
 from planning_context import peer_extracts
 
@@ -723,6 +723,9 @@ def report(path, requests, rows, traces, dataset, nodes=None, model=None, worker
     lines = ["# Case evaluation", "", "| Case | Verdict | Reason |", "|---|---|---|"]
     totals, conflicts, extracted = {}, [], []
     unresolved_cases = semantic_cases = conflict_only_reviews = 0
+    agreement_totals = {"regex_only": 0, "semantic_only": 0, "shared": 0, "conflicts": 0}
+    agreement_cases, agreement_by_kind = {}, {}
+    uncompared_rules = 0
     # Semantic extraction is the costly model step; reuse results saved by an interrupted run.
     saved = checkpoint.load(requests) if checkpoint is not None and model is not None else {}
     usage_lock = Lock()
@@ -786,12 +789,42 @@ def report(path, requests, rows, traces, dataset, nodes=None, model=None, worker
             conflicts.extend({"case_id": request["case_id"], "as_of": request["as_of"],
                               "verdict": verdict, "additional_conflict_review": details["additional_conflict_review"],
                               **conflict} for conflict in extraction.conflicts)
+            diagnosis = diagnostics(extraction)
+            agreement_cases[diagnosis["status"]] = agreement_cases.get(diagnosis["status"], 0) + 1
+            if diagnosis["status"] == "not_compared":
+                uncompared_rules += sum(diagnosis[key] for key in ("regex_only", "semantic_only", "shared"))
+            else:
+                for key in ("regex_only", "semantic_only", "shared", "conflicts"):
+                    agreement_totals[key] += diagnosis[key]
+                for kind, counts in diagnosis["by_kind"].items():
+                    for key, value in counts.items():
+                        agreement_by_kind.setdefault(kind, {"regex_only": 0, "semantic_only": 0, "shared": 0})
+                        agreement_by_kind[kind][key] += value
             extracted.append({"case_id": request["case_id"], "as_of": request["as_of"],
+                              "extraction_diagnostics": diagnosis,
                               "semantic_available": extraction.semantic_available, "rules": extraction.rules,
                               "unresolved": extraction.unresolved, "covered": extraction.covered,
                               "test_conditions": extraction.test_conditions,
                               "creative_verdicts": extraction.creative_verdicts})
+    compared = sum(agreement_totals.values())
+    agreement = {**agreement_totals, "agreement": agreement_totals["shared"] / compared if compared else None,
+                 "rules_in_uncompared_cases": uncompared_rules,
+                 "cases": dict(sorted(agreement_cases.items())), "by_kind": dict(sorted(agreement_by_kind.items()))}
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    rate = f"{agreement['agreement']:.1%}" if agreement["agreement"] is not None else "n/a"
+    path.with_name("extraction_agreement.md").write_text("\n".join([
+        "# Extraction agreement", "",
+        "Regex and semantic extraction compared from the merged rules without a model call; cases where the "
+        "semantic extractor did not run are not compared. Per-case figures are under extraction_diagnostics in "
+        "extracted_constraints.jsonl.", "",
+        f"- Rules: regex only {agreement['regex_only']}, semantic only {agreement['semantic_only']}, "
+        f"shared {agreement['shared']}; regex-vs-semantic conflicts {agreement['conflicts']}",
+        f"- Agreement (shared / all compared): {rate}",
+        f"- Rules in cases without semantic extraction (not compared): {uncompared_rules}",
+        "- Cases: " + ", ".join(f"{status} {count}" for status, count in agreement["cases"].items()), "",
+        "| Kind | Regex only | Semantic only | Shared |", "|---|---|---|---|",
+        *(f"| {kind} | {c['regex_only']} | {c['semantic_only']} | {c['shared']} |"
+          for kind, c in agreement["by_kind"].items())]) + "\n", encoding="utf-8")
     path.with_name("extraction_conflicts.jsonl").write_text(
         "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in conflicts), encoding="utf-8")
     path.with_name("extracted_constraints.jsonl").write_text(
@@ -811,7 +844,8 @@ def report(path, requests, rows, traces, dataset, nodes=None, model=None, worker
              "semantic_conflict_rate_among_extracted": (
                  len(semantic_conflict_ids) / semantic_cases if semantic_cases else None),
              "additional_review_cases_from_conflicts": conflict_only_reviews,
-             "conflict_induced_review_rate": conflict_only_reviews / denominator}
+             "conflict_induced_review_rate": conflict_only_reviews / denominator,
+             "extraction_agreement": agreement}
     path.with_name("evaluation_stats.json").write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
     return totals
 

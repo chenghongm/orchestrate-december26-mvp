@@ -34,6 +34,8 @@ RUN_SUMMARY = {"run_summary": True}
 DEFAULT_BATCH_SIZE = 50
 DEFAULT_CASE_RETRIES = 1
 CHECKPOINT_DIR = ".checkpoint"
+# Call-level usage across every run in an evaluation directory; --fresh does not clear it.
+LEDGER_NAME = "usage_ledger.jsonl"
 
 
 def rate(numerator, denominator):
@@ -96,7 +98,29 @@ def reused_usage(saved, traces, extraction_usage):
     return total
 
 
-def usage_report(path, model, count, reused=None):
+def ledger_totals(ledger):
+    """All calls recorded in the ledger: completed and failed, from every run, including discarded work."""
+    totals = {"calls": 0, "failed": 0, "input_tokens": 0, "output_tokens": 0, "runs": set(), "since": None}
+    if ledger is None or not ledger.is_file():
+        return None
+    with ledger.open(encoding="utf-8") as file:
+        for line in file:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            totals["runs"].add(entry.get("run"))
+            totals["since"] = min(filter(None, (totals["since"], entry.get("timestamp_utc"))), default=None)
+            if entry.get("failed"):
+                totals["failed"] += 1
+                continue
+            totals["calls"] += 1
+            totals["input_tokens"] += entry.get("input_tokens", 0) or 0
+            totals["output_tokens"] += entry.get("output_tokens", 0) or 0
+    return totals
+
+
+def usage_report(path, model, count, reused=None, ledger=None):
     reused = reused or {"calls": 0, "input_tokens": 0, "output_tokens": 0, "results": 0, "unrecorded": 0}
     now_in = sum(x.get("prompt_tokens", 0) for x in model.usage)
     now_out = sum(x.get("completion_tokens", 0) for x in model.usage)
@@ -130,14 +154,24 @@ def usage_report(path, model, count, reused=None):
         def part(label, n, tin, tout):
             money = f", ${cost(tin, tout):.6f}" if priced else ""
             return f"- {label}: {n} calls, {tin} input + {tout} output tokens{money}\n"
-        breakdown = ("Usage covers every result in this output, including results reused from the checkpoint "
-                     "of an earlier run:\n\n"
+        breakdown = ("The totals below cover the results in this output: this process's calls plus the usage "
+                     "recorded with each result reused from the checkpoint of an earlier run. They exclude work that "
+                     "produced no reused result, such as calls before an interruption or results later discarded; "
+                     "see the call ledger below for those.\n\n"
                      + part("This process", len(model.usage), now_in, now_out)
                      + part(f"Reused from checkpoint ({reused['results']} results)", reused["calls"],
                             reused["input_tokens"], reused["output_tokens"]) + "\n")
         if reused["unrecorded"]:
             breakdown += (f"{reused['unrecorded']} reused result(s) were saved before usage was recorded, so the "
                           "totals understate their cost.\n\n")
+    history = ""
+    if (recorded := ledger_totals(ledger)) is not None:
+        spent = f", ${cost(recorded['input_tokens'], recorded['output_tokens']):.6f}" if priced else ""
+        history = (f"\n## All recorded calls in this evaluation directory\n\n"
+                   f"{len(recorded['runs'])} run(s) since {recorded['since']}, including interrupted and discarded "
+                   f"work: {recorded['calls']} completed calls, {recorded['failed']} failed calls, "
+                   f"{recorded['input_tokens']} input + {recorded['output_tokens']} output tokens{spent}. "
+                   f"Source: {ledger.name} (one line per call; --fresh does not clear it).\n")
     path.write_text(
         f"# Usage report\n\nRequests: {count}\n\n{provider}"
         f"API availability: {availability}\n\n{breakdown}"
@@ -145,7 +179,7 @@ def usage_report(path, model, count, reused=None):
         f"Recorded call failures: {len(model.errors)}\n\n"
         f"Input tokens: {prompts}\n\nOutput tokens: {completions}\n\n"
         f"Total tokens: {prompts + completions} ({(prompts + completions) / count:.2f} per request)\n\n"
-        f"{pricing}Estimated cost: {estimate}\n", encoding="utf-8")
+        f"{pricing}Estimated cost: {estimate}\n{history}", encoding="utf-8")
 
 
 def select_requests(requests_path, case_ids=(), sample_size=None, selection=None, seed=None):
@@ -237,6 +271,8 @@ def run_workflow(dataset, requests_path, output_path, evaluation_dir, workers, c
             node["detail"] = "model_not_configured"
     model_identity = {"configured": model.configured, "model": model.name if model.configured else None,
                       "base_url": model.url if model.configured else None}
+    model.ledger = evaluation_dir / CHECKPOINT_DIR / LEDGER_NAME
+    model.run_id = uuid4().hex
     plans = Checkpoint(evaluation_dir / CHECKPOINT_DIR / "cases.jsonl",
                        {"kind": "case_plan", "dataset": store.version, "code": fingerprint(PLANNER_FILES),
                         **model_identity})
@@ -387,7 +423,7 @@ def run_workflow(dataset, requests_path, output_path, evaluation_dir, workers, c
         node["detail"] = ",".join(f"{status}:{total}" for status, total in sorted(verdicts.items()))
     with nodes.node(usage_report):
         usage_report(evaluation_dir / "usage_report.md", model, len(rows),
-                     reused_usage(saved, traces, extraction_usage))
+                     reused_usage(saved, traces, extraction_usage), model.ledger)
     return {"cases": len(rows), "interpretations": len(interpretations), "verdicts": verdicts,
             "model_calls": len(model.usage), "resumed_cases": resumed, "failed_cases": failures,
             "uncheckpointed_cases": degraded}

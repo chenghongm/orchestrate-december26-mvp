@@ -437,6 +437,36 @@ def merge(rules):
     return list(merged.values()), conflicts
 
 
+def diagnostics(extraction):
+    """Deterministic comparison of the regex and semantic extractors for one case, computed from the merged rules
+    and recorded conflicts alone (no model call), so it can be recomputed from extracted_constraints.jsonl.
+
+    Each merged rule is regex-only, semantic-only or shared (both extractors produced the same rule). A
+    semantic-vs-regex conflict counts once as a disagreement. Agreement = shared / (shared + regex-only +
+    semantic-only + conflicts); it is None when the semantic extractor did not run or neither found a rule.
+    """
+    counts = {"regex_only": 0, "semantic_only": 0, "shared": 0}
+    by_kind = {}
+    for rule in extraction.rules:
+        extractors = {source.get("extractor") for source in rule.get("sources", [])} or {rule.get("extractor")}
+        bucket = ("shared" if {"regex", "semantic"} <= extractors else
+                  "regex_only" if extractors == {"regex"} else "semantic_only")
+        counts[bucket] += 1
+        by_kind.setdefault(rule["kind"], dict.fromkeys(counts, 0))[bucket] += 1
+    disagreements = sum(conflict["conflict_type"] == "semantic_vs_regex" for conflict in extraction.conflicts)
+    other = len(extraction.conflicts) - disagreements
+    compared = sum(counts.values()) + disagreements
+    if not extraction.semantic_available:
+        status, rate = "not_compared", None
+    elif compared == 0:
+        status, rate = "both_empty", None
+    else:
+        rate = counts["shared"] / compared
+        status = "full" if rate == 1 else "none" if counts["shared"] == 0 else "partial"
+    return {**counts, "conflicts": disagreements, "same_extractor_conflicts": other, "agreement": rate,
+            "status": status, "by_kind": by_kind}
+
+
 def semantic_extract(model, request, brief, metrics):
     payload = {"question": request["question"], "brief": brief, "structured_secondary_metric": request["secondary_metric"],
                "secondary_operator": request["secondary_operator"], "secondary_limit_pct": request["secondary_limit_pct"],

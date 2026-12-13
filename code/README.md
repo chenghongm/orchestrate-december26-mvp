@@ -34,7 +34,7 @@ run_workflow
       Planner.analyze (agent.py), only evidence reported by as_of
         a. screen_candidates     metrics per (scope, ad); secondary limit; exclusion reasons;
                                  signed indivisible block → projected whole outcomes
-        b. inspect_candidates    frames inside reported playback windows vs signed creative conditions;
+        b. inspect_candidates    structured frame elements inside reported playback windows vs signed conditions;
                                  rules first, then a grounded model judgement when frames are verified
         c. peer checks           peer deliveries named by ID, or ads of a named peer brand / "competitors"
         d. analyze_comparisons   completed A/B tests: arms, design, attribution, copy-language check
@@ -59,8 +59,9 @@ run_workflow
        audit             rebuild candidates; budget, caps, metrics, dominance, citations, comparisons,
                          test conditions, signed blocks, signed test quote → PASS / REVIEW / FAIL
                          (failed case → FAIL)
-       → evaluation.md, extracted_constraints.jsonl, extraction_conflicts.jsonl, evaluation_stats.json
-  7. usage_report        usage_report.md: provider, model, pricing basis, tokens, estimated cost
+       → evaluation.md, extracted_constraints.jsonl, extraction_conflicts.jsonl, evaluation_stats.json,
+         extraction_agreement.md
+  7. usage_report        usage_report.md: provider, model, pricing basis, tokens, estimated cost; call ledger
   │
   ▼
 stdout JSON summary + node timing leaderboard; runs/latest-run.json; exit 0, or 3 if any case failed
@@ -88,7 +89,7 @@ run_workflow
       Planner.analyze（agent.py），只用 as_of 之前已报告的证据
         a. screen_candidates     按 (scope, ad) 计算指标；检查次要指标上限；标记排除原因；
                                  签约整块预订 → 预测可得的整数结果数
-        b. inspect_candidates    在已报告的播放窗口内抽帧，对照签约的创意条件；
+        b. inspect_candidates    在已报告的播放窗口内抽帧，得到结构化的画面元素，对照签约的创意条件；
                                  先用规则，帧已核实但规则无法判定时再用有引文依据的模型判断
         c. peer checks           题目点名的同行 delivery ID，或点名的同行品牌 / "competitors" 的广告
         d. analyze_comparisons   已完成的 A/B 实验：分臂统计、设计、归因、文案语言检查
@@ -113,8 +114,9 @@ run_workflow
        audit             独立重建候选；检查预算、上限、指标、被支配、引用、实验对比、
                          测试条件、签约整块、签约测试报价 → PASS / REVIEW / FAIL
                          （失败的 case → FAIL）
-       → evaluation.md, extracted_constraints.jsonl, extraction_conflicts.jsonl, evaluation_stats.json
-  7. usage_report        usage_report.md：服务商、模型、计价依据、token 用量、估算成本
+       → evaluation.md, extracted_constraints.jsonl, extraction_conflicts.jsonl, evaluation_stats.json,
+         extraction_agreement.md
+  7. usage_report        usage_report.md：服务商、模型、计价依据、token 用量、估算成本；逐次调用台账
   │
   ▼
 stdout 输出 JSON 摘要 + 节点耗时排行；更新 runs/latest-run.json；退出码 0，有失败 case 时为 3
@@ -132,7 +134,12 @@ stdout 输出 JSON 摘要 + 节点耗时排行；更新 runs/latest-run.json；�
 
 Keep `.checkpoint/` out of `code.zip`. Evidence indexes stay in memory once built. The code part of the key is `PLANNER_FILES` / `EXTRACTION_FILES` in checkpoint.py; a test fails if either misses a module its entry points import.
 
-usage_report.md covers every result in the output. After a resume it adds the usage recorded with each reused plan, shared interpretation (counted once) and extraction to this process's usage, and lists both parts.
+usage_report.md has two scopes:
+
+| Scope | Covers | Source |
+|---|---|---|
+| Totals (Completed model calls … Estimated cost) | Results in this output: this process's calls, plus the usage recorded with each reused plan, shared interpretation (counted once) and extraction | Model calls in this process + `model_usage` saved with each checkpointed result |
+| All recorded calls in this evaluation directory | Every completed and failed call of every run, including work before an interruption and results later discarded | `.checkpoint/usage_ledger.jsonl`, one line per call; `--fresh` does not clear it |
 
 ## Model configuration
 
@@ -178,7 +185,7 @@ Rules that are easy to get wrong:
 - An attribution claim needs a causal verb. "Alone" and "solely" only strengthen one, and "attributed install" or "attribution window" are measurement terms.
 - "Test drive" and reviews of a finished A/B report do not request a new test.
 - A model judgement of creative counts only if every quote it relies on appears in the recorded observations or copy.
-- A model frame description keeps only visible facts: sentences (outside quoted on-screen text) about eligibility, sign-off, records, recommendations, spending, tests or performance are removed, and nothing is kept if no visual fact remains. `price_visible` is true, false (no price in any frame) or unknown.
+- Frame observations are structured: the model returns typed elements per frame (`kind` from a fixed list, a short `description`, verbatim on-screen `text`), and the published description is built from those fields only. Descriptions with quotation marks, effects, causes, results or judgements, and any field that refers to the experiment itself (arms, treatment or control), are dropped; nothing is kept if no element survives. `price_visible` is true, false (no price in any frame) or unknown.
 - The vision prompt gets only the creative elements the request names, not the request's decision wording.
 
 Standalone evaluator:
@@ -189,7 +196,7 @@ python3 code/evaluation/main.py --semantic --env-file .env      # adds model ext
 python3 code/tests/semantic_fixtures.py [--env-file .env]       # annotated extraction fixtures
 ```
 
-The conflict-only review count in `evaluation_stats.json` compares each verdict with a rules-only replay.
+The conflict-only review count in `evaluation_stats.json` compares each verdict with a rules-only replay. `extraction_agreement.md` (and `extraction_agreement` in the stats) counts merged rules found by regex only, by the semantic extractor only, and by both, plus regex-vs-semantic conflicts, overall and by rule kind; agreement = shared / all compared. It is computed from the merged rules without a model call, and cases without semantic extraction are reported as not compared.
 
 ## Quick case runs
 
