@@ -66,6 +66,10 @@ def unresolved_rollout(request, rules, block_checked=False):
     if block_checked:
         # The complete-block rule is verified against the signed booking records by check_blocks.
         question = " ".join(part for part in SENTENCES.split(question) if not BLOCK_RESTATEMENT.search(part))
+        # References to the signed blocks themselves are covered by the same check; the rest of
+        # each sentence is still screened.
+        question = re.sub(r"\b(?:fixed (?:media )?(?:bookings?|reservations?)|signed (?:block|booking)s?"
+                          r"(?: quotes?)?|signed quotes?|block quotes?)\b", "", question, flags=re.I)
     for rule in rules:
         for quote in rule.get("sources", [rule]):
             question = question.replace(quote["source_text"], "")
@@ -298,7 +302,8 @@ def audit(request, row, trace, source, extraction=None, diagnostics=None):
         review.append("Review unresolved rollout wording or missing campaign brief.")
     reservation = any(r["kind"] == "full_budget_reservation" for r in rules)
     slot_limit = min((int(r["limit"]) for r in rules if r["kind"] == "maximum_allocations"), default=math.inf)
-    if reservation:
+    if reservation or any(item.get("covered_as") in ("block_booking", "single_booking")
+                          for item in extraction.covered):
         slot_limit = min(1, slot_limit)
     candidates = {key: evaluate_candidate(request, source, by_scope[key[0]], key[1], ds, rules, reservation)
                   for key, ds in groups.items()}

@@ -4,6 +4,7 @@ import math
 import re
 import subprocess
 from collections import defaultdict
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 
@@ -21,6 +22,39 @@ def meets_limit(value, status, operator, limit):
     if status != "confirmed" or value is None:
         return None
     return {"<=": value <= limit, ">=": value >= limit, "=": value == limit}[operator]
+
+
+# A signed booking that can only be bought whole, at its quoted price.
+SIGNED_BLOCK = re.compile(r"\bindivisible\b|\bfull block price\b|\bno partial (?:placement|block)", re.I)
+ONE_BLOCK = re.compile(r"\bat most one (?:complete |whole )?(?:block|booking|reservation)\b", re.I)
+
+
+def signed_block(limits, metrics, request):
+    """The whole-block price of a signed indivisible booking and its projected whole outcomes."""
+    prices = {r["max_spend_usd"] for r in limits
+              if SIGNED_BLOCK.search(r["reason"] or "") and r["max_spend_usd"] is not None}
+    if len(prices) != 1:
+        return None
+    price = Decimal(str(prices.pop()))
+    count, spend = metrics["count"], metrics["spend"]
+    # Scale the ad's historical outcomes to the block's quoted budget and round down to whole outcomes.
+    projected = (int(price * count // Decimal(str(spend)))
+                 if count is not None and spend and metrics["primary_status"] == "confirmed" else None)
+    block = {"block_price_usd": float(price), "projected_outcomes": projected,
+             "basis": "floor(block price x historical qualifying outcomes / historical spend)",
+             "limit_ids": sorted(r["limit_id"] for r in limits if SIGNED_BLOCK.search(r["reason"] or ""))}
+    if projected:
+        objective = request["objective"]
+        if objective == "cost_per_outcome":
+            block["ranking"] = float(price) / projected
+        elif objective == "net_value" and request.get("outcome_value_usd"):
+            value = projected * (float(request["outcome_value_usd"]) - float(request.get("incentive_cost_usd") or 0))
+            block["ranking"] = -(value - float(price)) if value > float(price) else None
+        else:
+            block["ranking"] = -projected
+    else:
+        block["ranking"] = None
+    return block
 
 
 def fmt(value):
@@ -58,7 +92,7 @@ class Planner:
         reservation = any(rule["kind"] == "full_budget_reservation" for rule in constraints)
         maximum_allocations = min((rule["limit"] for rule in constraints
                                    if rule["kind"] == "maximum_allocations"), default=math.inf)
-        if reservation:
+        if reservation or ONE_BLOCK.search(request["question"]):
             maximum_allocations = min(maximum_allocations, 1)
 
         def cite(source, detail):
@@ -107,6 +141,10 @@ class Planner:
                 ranking = self.rank(request, m)
                 if forecast is not None and ranking is not None:
                     ranking = -m["primary"]
+                block = None if reservation else signed_block(limits, m, request)
+                if block is not None:
+                    # A whole block is ranked by what its signed budget projects, not by historical efficiency.
+                    ranking = block.pop("ranking")
                 reasons = []
                 if ad["campaign_id"] != request["campaign_id"] or ad["ad_source"] != "campaign":
                     reasons.append("NON_CLIENT_AD")
@@ -129,6 +167,8 @@ class Planner:
                                                      if contribution is not None else None, "sources": terms}
                     if forecast is not None:
                         row["forecast"] = forecast
+                if block is not None:
+                    row["forecast"] = block
                 for rule in constraints:
                     kind = rule["kind"]
                     source = {key: rule[key] for key in ("source_id", "source_text")}
@@ -180,7 +220,11 @@ class Planner:
                     cite(limit["limit_id"], limit["reason"])
                 if any(r["remaining_capacity"] == 0 for r in limits) or 0 in caps:
                     reasons.append("ZERO_CAPACITY_OR_CAP")
-                candidate = {"scope_id": scope_id, "ad_id": ad_id, "ranking": ranking,
+                if block is not None:
+                    for limit_id in block["limit_ids"]:
+                        cite(limit_id, f"Signed indivisible block: ${block['block_price_usd']:g}; projects "
+                                       f"{fmt(block['projected_outcomes'])} whole qualifying outcomes.")
+                candidate = {"scope_id": scope_id, "ad_id": ad_id, "ranking": ranking, "block": block,
                              "cap": min(caps, default=None), "reasons": reasons, "metrics": m,
                              "cap_state": "unknown_cap" if "CAP_UNKNOWN" in reasons else (
                                  "known_cap" if caps else "no_additional_cap"),
@@ -337,6 +381,11 @@ class Planner:
                                          scope_cap - scope_used[scope_id] if scope_cap is not None else remaining,
                                          candidate["cap"] if candidate["cap"] is not None else remaining)
                                      + 1e-9) * 100) / 100
+                if candidate["block"] is not None:
+                    # A signed block is bought whole or not at all.
+                    if amount + 1e-9 < candidate["block"]["block_price_usd"]:
+                        continue
+                    amount = candidate["block"]["block_price_usd"]
                 if amount <= 0 or (reservation and amount != budget):
                     continue
                 allocation = {"ad_variant_id": ad_id, "scope": {"scope_id": scope_id},
@@ -408,6 +457,11 @@ class Planner:
                                for c in candidates if c["reasons"])
             rationale = (f"Allocate {funded}. " if funded else "No evidence-backed allocation. ")
             rationale += f"Retain ${remaining:g}. Rank qualifying placements by {request['objective']} under the applicable limits."
+            if blocks_ranked := [c for c in candidates if c["block"] is not None]:
+                rationale += (" Signed whole blocks are compared by projected whole outcomes, "
+                              "floor(block price x historical outcomes / historical spend): " + "; ".join(
+                                  f"{c['ad_id']} in {c['scope_id']} ${c['block']['block_price_usd']:g} -> "
+                                  f"{fmt(c['block']['projected_outcomes'])}" for c in blocks_ranked) + ".")
             if blocks:
                 rationale += " Excluded or deferred: " + blocks + "."
             funded_ids = {a["ad_variant_id"] for a in allocations}

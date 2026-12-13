@@ -867,9 +867,19 @@ class WorkflowSmokeTests(unittest.TestCase):
             ("case_1", "Placement approval requires the shipped creative to use Apple Watch close-up.", None),
             ("campaign_03", "Spend only in eligible stores.", None),
             ("case_1", "Recommend a follow-up test for ad_46 only if its settled count is zero, then fund it.", None),
+            ("case_1", "Which signed booking supports more retained orders after you check the returns ceiling?",
+             "secondary_limit_restatement"),
+            ("case_1", "Seattle has two fixed pickup bookings and can reserve only one.", "single_booking"),
+            ("case_1", "Keep the returns ceiling at 8%.", None),
+            ("case_1", "Compare the two signed reservations with the return ceiling and leave the money open if "
+                       "neither has positive value.", None),
+            ("case_1", "Reconcile the order count and offer credit under the current return ceiling.", None),
+            ("case_1", "Respect the uninstall ceiling.", None),
         ):
             with self.subTest(text=text):
-                self.assertEqual(classify_unresolved({"source_id": source_id, "source_text": text}, brief), expected)
+                self.assertEqual(classify_unresolved({"source_id": source_id, "source_text": text}, brief,
+                                                     secondary_metric="eligible_fold8_return_rate",
+                                                     secondary_operator="<="), expected)
 
     def test_complete_block_rule_is_checked_against_signed_bookings(self):
         request = select_requests(self.dataset / "marketing_requests.csv", ("case_54",))[0]
@@ -877,8 +887,16 @@ class WorkflowSmokeTests(unittest.TestCase):
         model.ask.return_value = None
         planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "blocks.jsonl"))
         row, _ = planner.analyze(request, interpret(model, request))
+        # The planner buys the block that projects more whole outcomes, at its complete signed price.
+        self.assertEqual(row["allocations_json"], [{"ad_variant_id": "ad_41", "scope": {"scope_id": "scope_336"},
+                                                   "allocation_usd": 150.0}])
+        forecasts = {m["ad_variant_id"]: m["forecast"]["projected_outcomes"] for m in row["decision_metrics_json"]
+                     if m["scope"]["scope_id"] == "scope_336"}
+        self.assertEqual(forecasts, {"ad_41": 11, "ad_42": 7})
+        self.assertIn("ad_41 in scope_336 $150 -> 11", row["rationale"])
         extraction = extract_case(request, self.store)
         self.assertTrue(any(item["covered_as"] == "block_booking" for item in extraction.covered))
+        self.assertEqual(audit(request, row, {}, self.store, extraction)[0], "PASS")
         # ad_41's signed $150 block projects floor(150 * 108 / 1453.08) = 11 outcomes; ad_42's $71 block, 7.
         for ad_id, amount, failure in (
             ("ad_42", 71, "ad_41/scope_336 projects 11 outcomes"),  # complete block, fewer outcomes

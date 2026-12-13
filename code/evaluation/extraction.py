@@ -101,11 +101,39 @@ TEST_CONDITION = re.compile(
     r"only\s+if\b[^.]*\bsettled\s+(?:confirmed\s+)?(?:outcome\s+)?count\s+(?:of|is)\s+(?:zero|0)\b", re.I)
 
 
+SINGLE_BOOKING = re.compile(r"\b(?:can|may)\s+(?:reserve|book|fund|take)\s+only\s+one\b|"
+                            r"\bonly\s+one\s+(?:block|booking|reservation)\b", re.I)
+# "after you check the returns ceiling": the request's own structured secondary limit, named in words.
+NAMED_LIMIT = re.compile(r"\b([a-z]+(?:-[a-z]+)?)\s+(ceiling|cap|maximum|floor|minimum|limit)\b", re.I)
+LIMIT_DIRECTION = {"ceiling": "<=", "cap": "<=", "maximum": "<=", "floor": ">=", "minimum": ">="}
+
+
+# Obligations besides the named limit that keep a sentence unresolved.
+OTHER_OBLIGATION = re.compile(
+    r"\b(?:reconcil\w*|contribution|credit\w*|value|leave|hold|retain|reserve the right|unless|only if|if|"
+    r"must|shall|require[sd]?|exclude\w*|do not|don.t|never|approv\w*|sign[- ]off)\b", re.I)
+
+
+def restates_secondary_limit(sentence, metric, operator):
+    if re.search(r"\d", sentence) or not metric:
+        return False
+    key = f"_{metric.casefold()}_"
+    for match in NAMED_LIMIT.finditer(sentence):
+        word = match[1].casefold().replace("-", "_")
+        stems = {word, word[:-1] if word.endswith("s") else word}
+        direction = LIMIT_DIRECTION.get(match[2].casefold())
+        rest = sentence[:match.start()] + sentence[match.end():]
+        if (any(f"_{stem}_" in key for stem in stems) and direction in (None, operator)
+                and not OTHER_OBLIGATION.search(rest)):
+            return True
+    return False
+
+
 def sentences_of(text):
     return [part for part in SENTENCES.split(text) if part.strip()]
 
 
-def classify_unresolved(item, brief, reservation=False):
+def classify_unresolved(item, brief, reservation=False, secondary_metric=None, secondary_operator=None):
     """Return why unresolved wording is accounted for, or None when it still needs review."""
     text = item["source_text"]
     if item["source_id"].startswith("campaign_"):
@@ -118,6 +146,10 @@ def classify_unresolved(item, brief, reservation=False):
         return "measurement_definition"
     if parts and all(BLOCK_RESTATEMENT.search(part) for part in parts):
         return "block_booking"
+    if parts and all(SINGLE_BOOKING.search(part) and not re.search(r"\d", part) for part in parts):
+        return "single_booking"
+    if parts and all(restates_secondary_limit(part, secondary_metric, secondary_operator) for part in parts):
+        return "secondary_limit_restatement"
     if TEST_CONDITION.search(text) and not ROLLOUT_ACTION.search(text):
         return "test_condition"
     return None
@@ -536,7 +568,8 @@ def extract(request, brief, scopes, metrics, model=None):
                                           "sentence_text": original, "reason": reason})
     remaining = []
     for item in result.unresolved:
-        kind = classify_unresolved(item, brief, reservation)
+        kind = classify_unresolved(item, brief, reservation, request["secondary_metric"],
+                                   request["secondary_operator"])
         if kind is None:
             remaining.append(item)
         elif kind == "test_condition":
