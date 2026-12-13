@@ -120,7 +120,7 @@ def screen_element(element):
 def frame_key(at, image, times, images):
     """The sent frame a described frame refers to: the matching sent timestamp, or the gallery image number.
     None when it refers to nothing that was sent (an unsent timestamp, image 0, image 9 of 8, or no number).
-    Without timestamps or a gallery there is one picture, and every frame refers to it.
+    Without timestamps or a gallery there is one still, described once as one frame.
     """
     if times:
         if not isinstance(at, (int, float)) or isinstance(at, bool):
@@ -129,7 +129,10 @@ def frame_key(at, image, times, images):
         return nearest if abs(at - nearest) <= FRAME_TOLERANCE_MS else None
     if images > 1:
         return image if isinstance(image, int) and not isinstance(image, bool) and 1 <= image <= images else None
-    return "single"
+    # A single still has no timeline and one picture: no timestamp (or 0) and no image number (or 1).
+    still_time = at is None or (isinstance(at, (int, float)) and not isinstance(at, bool) and at == 0)
+    still_image = image is None or (isinstance(image, int) and not isinstance(image, bool) and image == 1)
+    return "single" if still_time and still_image else None
 
 
 def screen_observation(result, reference, path, times=(), images=0):
@@ -166,13 +169,13 @@ def screen_observation(result, reference, path, times=(), images=0):
             key = frame_key(at, image, times, images)
             if key is None:
                 problems.append(f"{label.lower()} was not sent")
-            elif key in seen and key != "single":
+            elif key in seen:
                 problems.append(f"{label.lower()} is described twice")
             seen.append(key)
             parts.append(f"{label}: " + "; ".join(kept) + ".")
     if not parts:
         return None
-    expected = set(times) | set(range(1, images + 1) if images > 1 else ())
+    expected = set(times) | (set(range(1, images + 1)) if images > 1 else {"single"} if images == 1 else set())
     if missing := expected - set(seen):
         problems.append(f"{len(missing)} of {len(expected)} sent frames undescribed")
     if problems:
@@ -894,7 +897,8 @@ class Planner:
         images = len(pictures) if not times else 0
         order = (f"Frame timestamps in order (ms): {times}." if times else
                  f"The {images} images are the ad's gallery cards in order; give each frame its image number "
-                 "(1-based) and a null timestamp_ms." if images > 1 else "")
+                 "(1-based) and a null timestamp_ms." if images > 1 else
+                 "There is one still image: return exactly one frame, with image 1 and a null timestamp_ms.")
         result = self.model.ask(
             "List what is visible in each supplied frame as structured elements. Return JSON: frames, a list of "
             "{timestamp_ms, image, elements}; each element is {kind, description, text}. kind is one of "

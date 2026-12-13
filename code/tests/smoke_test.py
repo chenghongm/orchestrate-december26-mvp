@@ -1399,7 +1399,7 @@ class WorkflowSmokeTests(unittest.TestCase):
                          {"kind": "other", "description": f"“{claim}”", "text": None},
                          {"kind": "text", "description": None, "text": f"“{claim}”"},
                          {"kind": "headline", "description": f'"{claim}"', "text": f'"{claim}"'}]
-        return {"frames": [{"timestamp_ms": 1200, "elements": elements}], "price_visible": False}
+        return {"frames": [{"timestamp_ms": None, "image": 1, "elements": elements}], "price_visible": False}
 
     def assert_no_claims(self, text):
         for claim in self.CLAIMS:
@@ -1408,8 +1408,8 @@ class WorkflowSmokeTests(unittest.TestCase):
 
     def test_frame_observations_are_structured_and_exclude_claims(self):
         from agent import combine_price_visible, screen_observation
-        seen = screen_observation(self.claim_laden_frames(), "image", "media/x.jpg")
-        self.assertEqual(seen["detail"], "At 1.200s: product: a phone resting on a wooden table; cta button: green "
+        seen = screen_observation(self.claim_laden_frames(), "image", "media/x.jpg", images=1)
+        self.assertEqual(seen["detail"], "In image 1: product: a phone resting on a wooden table; cta button: green "
                                          "button (on-screen text “Reduce your bill by 40%”).")
         self.assertEqual(seen["visible_text"], ["Reduce your bill by 40%"])  # real ad copy is kept as text
         self.assertEqual((seen["screened_claims"], seen["price_visible"]), (10, False))
@@ -1589,12 +1589,35 @@ class WorkflowSmokeTests(unittest.TestCase):
             with self.subTest(name), self.assertLogs("agent", level="WARNING") as logs:
                 self.assertIsNone(Planner.inspect_model.__wrapped__(planner, path, None, None, "Which card?"))
             self.assertIn(problem, logs.output[0])
-        # A single image keeps the plain frame label and the prompt names no gallery.
+        # A single still is described exactly once, as one frame with no timestamp (or 0) and no image number
+        # (or 1). The prompt asks for exactly that and names no gallery.
         single = self.store.ads["ad_63"]["media_path"]
-        Planner.inspect_model.__wrapped__(planner, single, None, None, "q")
+        still = {"elements": [{"kind": "headline", "description": "Large white lettering", "text": "BATTLE ROYALE"}]}
+        for frame_fields in ({}, {"timestamp_ms": None}, {"timestamp_ms": 0}, {"image": 1},
+                             {"timestamp_ms": 0, "image": 1}):
+            model.ask.return_value = {"price_visible": False, "frames": [{**still, **frame_fields}]}
+            with self.subTest(still=frame_fields):
+                observation = Planner.inspect_model.__wrapped__(planner, single, None, None, "q")
+                self.assertIn("BATTLE ROYALE", observation["detail"])
         prompt, pictures = model.ask.call_args.args
         self.assertEqual(len(pictures), 1)
         self.assertNotIn("gallery cards", prompt)
+        self.assertIn("exactly one frame, with image 1 and a null timestamp_ms", prompt)
+        for name, frames, problem in (
+                ("described twice", [still, still], "is described twice"),
+                ("split across numbered frames", [{**still, "image": 1}, {**still, "image": 2}], "was not sent"),
+                ("image 2", [{**still, "image": 2}], "was not sent"),
+                ("timestamp on a still", [{**still, "timestamp_ms": 1500}], "was not sent"),
+                ("boolean image", [{**still, "image": True}], "was not sent"),
+                ("only a claim", [{"elements": [{"kind": "other", "description": "Arm B caused the lift"}]}], None)):
+            model.ask.return_value = {"price_visible": False, "frames": frames}
+            with self.subTest(still=name):
+                if problem is None:  # nothing survives screening, so there is no observation at all
+                    self.assertIsNone(Planner.inspect_model.__wrapped__(planner, single, None, None, "q"))
+                    continue
+                with self.assertLogs("agent", level="WARNING") as logs:
+                    self.assertIsNone(Planner.inspect_model.__wrapped__(planner, single, None, None, "q"))
+                self.assertIn(problem, logs.output[0])
 
     def test_extraction_agreement_diagnostics_are_deterministic(self):
         from evaluation.extraction import Extraction, diagnostics
