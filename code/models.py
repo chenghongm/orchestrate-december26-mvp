@@ -22,6 +22,11 @@ SYSTEM = (
 )
 
 
+# Seconds to wait for a response. A text call is quick; each picture adds vision work, and an 8-image gallery
+# call took about 23 seconds, so the wait grows with the number of pictures.
+TEXT_TIMEOUT = 18
+PICTURE_TIMEOUT = 6
+
 class Model:
     def __init__(self):
         self.key = os.getenv("OPENAI_API_KEY")
@@ -100,7 +105,8 @@ class Model:
             payload = {"model": self.name, "response_format": {"type": "json_object"},
                        "messages": [{"role": "system", "content": SYSTEM},
                                     {"role": "user", "content": content}]}
-            response = self._call(payload, self.vision_slots if pictures else self.slots)
+            response = self._call(payload, self.vision_slots if pictures else self.slots,
+                                  timeout=TEXT_TIMEOUT + PICTURE_TIMEOUT * len(pictures))
             if response is None:
                 return None
             try:
@@ -121,7 +127,7 @@ class Model:
         LOGGER.warning("Model API call failed: reason=%s attempts=%d. Continuing without this model result.",
                        category, attempts)
 
-    def _call(self, payload, slots):
+    def _call(self, payload, slots, timeout=None):
         with slots:
             for attempt in range(3):
                 if self.disabled:
@@ -135,7 +141,7 @@ class Model:
                         self.attempts += 1
                         self.in_flight += 1
                     try:
-                        with urlopen(req, timeout=18) as result:
+                        with urlopen(req, timeout=timeout or TEXT_TIMEOUT) as result:
                             response = json.load(result)
                     finally:
                         with self.lock:

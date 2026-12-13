@@ -577,20 +577,30 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertTrue(all(row["approval_unresolved"] for row in scores))
 
     def test_video_model_fallback_samples_representative_frames_inside_the_cut(self):
+        def describe(prompt, pictures, skip=0):
+            sent = json.loads(re.search(r"Frame timestamps in order \(ms\): (\[[^]]*\])", prompt)[1])
+            return {"price_visible": False, "frames": [{"timestamp_ms": ms, "elements": [
+                {"kind": "caption", "description": "white caption at the bottom", "text": "A visible line"}]}
+                for ms in sent[skip:]]}
+
         model = Mock()
         model.configured = True
-        model.ask.return_value = {"frames": [{"timestamp_ms": 8000, "elements": [
-            {"kind": "caption", "description": "white caption at the bottom", "text": "A visible line"}]}],
-            "price_visible": False}
+        model.ask.side_effect = describe
         planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "frame-sampling.jsonl"))
         with patch("agent.frame", return_value="data:image/jpeg;base64,fixture") as read_frame:
-            observation = planner.inspect_model("fixture.mp4", 7200, 11600, "Inspect the delivered window.")
+            observation = Planner.inspect_model.__wrapped__(planner, "fixture.mp4", 7200, 11600, "Inspect the cut.")
         times = [args.args[1] for args in read_frame.call_args_list]
         self.assertEqual(len(times), 5)
         self.assertEqual(times, sorted(set(times)))
         self.assertTrue(all(7.2 < time < 11.6 for time in times))
         self.assertEqual(len(model.ask.call_args.args[1]), 5)
         self.assertIn("7.200–11.600s", observation["reference"])
+        # A frame that was sent but not described has not been checked, so the window is not verified.
+        model.ask.side_effect = lambda prompt, pictures: describe(prompt, pictures, skip=1)
+        with patch("agent.frame", return_value="data:image/jpeg;base64,fixture"), \
+                self.assertLogs("agent", level="WARNING") as logs:
+            self.assertIsNone(Planner.inspect_model.__wrapped__(planner, "fixture.mp4", 7200, 11600, "Inspect."))
+        self.assertIn("left 1 of 5 sent frames undescribed", logs.output[0])
 
     def test_http_429_retries_are_bounded_without_network(self):
         with patch.dict(os.environ, {
@@ -1323,6 +1333,21 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertIn("Estimated cost: $0.011700 ($0.002925 per request)", text)
         self.assertIn("They exclude work that produced no reused result", text)
 
+    def test_vision_calls_wait_longer_with_more_pictures(self):
+        import io
+        from models import PICTURE_TIMEOUT, TEXT_TIMEOUT
+        body = {"choices": [{"message": {"content": "{}"}}], "usage": {}}
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "offline-test-placeholder", "ORCHESTRATE_MODEL": "mock-model"}):
+            model = Model()
+            for pictures in ((), ("data:image/jpeg;base64,AA",), ("data:image/jpeg;base64,AA",) * 8):
+                with patch("models.urlopen") as transport:
+                    transport.return_value.__enter__.return_value = io.BytesIO(json.dumps(body).encode())
+                    model.ask("describe", pictures)
+                with self.subTest(pictures=len(pictures)):
+                    self.assertEqual(transport.call_args.kwargs["timeout"], TEXT_TIMEOUT + PICTURE_TIMEOUT * len(pictures))
+        # An 8-image gallery call measured about 23 seconds, beyond the 18-second text wait.
+        self.assertGreater(TEXT_TIMEOUT + PICTURE_TIMEOUT * 8, 23)
+
     def test_call_ledger_keeps_interrupted_and_discarded_calls(self):
         import io
         from main import usage_report
@@ -1415,7 +1440,8 @@ class WorkflowSmokeTests(unittest.TestCase):
                          "training caption.", "A fit-only side profile does not satisfy this placement."],
             "record_backed": ["Signed trafficking handoff for both trial variants in this placement.",
                               "The approved package uses the delivered ad and its associated asset, caption, and "
-                              "CTA.", "Apply the limit to the footage that actually played in this placement."]})
+                              "CTA.", "Apply the limit to the footage that actually played in this placement."],
+            "unchanged": []})
         # Clearance that names what it covers is a creative condition, not a record statement.
         for text in ("The current price-led slot is cleared only if the starting monthly price is legible.",
                      "The trade-in slot is cleared for the light silver device hero.",
@@ -1423,6 +1449,33 @@ class WorkflowSmokeTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(signed_clauses("", [{"reason": "Signed placement sign-off note. " + text}])
                                  ["creative"], [text])
+        # An instruction on how to check is not a condition the creative can meet.
+        self.assertEqual(signed_clauses("", [{"reason": "Signed placement sign-off note. The white SKU cannot be "
+                                                        "used in this booking. Check the media as served."}]),
+                         {"creative": ["The white SKU cannot be used in this booking."],
+                          "record_backed": ["Signed placement sign-off note.", "Check the media as served."],
+                          "unchanged": []})
+        # A permission and a demand in one sentence: the demand is still checked.
+        mixed = signed_clauses("", [{"reason": "Signed placement sign-off note. The blue background may remain, "
+                                               "but the price requires clear visibility. An ingredient inset is "
+                                               "fine; the flavor label must be legible."}])
+        self.assertEqual(mixed["creative"], ["the price requires clear visibility.", "the flavor label must be legible."])
+        self.assertEqual(mixed["record_backed"], ["Signed placement sign-off note.", "The blue background may remain",
+                                                  "An ingredient inset is fine"])
+        # A temporal "while" is part of the condition, not a second clause.
+        moving = "The fit placement requires a side-on view of the clip visible while the wearer is moving."
+        self.assertEqual(signed_clauses("", [{"reason": "Signed placement sign-off note. " + moving}])["creative"],
+                         [moving])
+        # An abbreviation does not end a sentence.
+        self.assertEqual(signed_clauses("", [{"reason": "Signed placement sign-off note. Shot in the U.S. market "
+                                                        "only. The logo must stay visible."}])["creative"],
+                         ["Shot in the U.S. market only.", "The logo must stay visible."])
+        # Keeping a served element as served is met by the delivered ad; it binds only recommended changes.
+        self.assertEqual(signed_clauses("", [{"reason": "Signed placement sign-off note. The partner signed off only "
+                                                        "the English body copy. The offer and button stay as served."}]),
+                         {"creative": ["The partner signed off only the English body copy."],
+                          "record_backed": ["Signed placement sign-off note."],
+                          "unchanged": ["The offer and button stay as served."]})
         # Only the "placement approval requires" sentence of a question is a term, not the request around it.
         question = ("Which existing ad can we fund, and what exactly should we keep visible? Placement approval "
                     "requires the shipped creative to use the season explainer. Count one eligible open.")
@@ -1467,11 +1520,14 @@ class WorkflowSmokeTests(unittest.TestCase):
         files = [line for line in path.splitlines() if line.strip()]
         self.assertEqual(len(files), 8)
         model = Mock(configured=True)
-        model.ask.return_value = {"price_visible": False, "frames": [
-            {"timestamp_ms": None, "image": 1, "elements": [{"kind": "product", "description": "Several case colors",
-                                                              "text": None}]},
-            {"timestamp_ms": None, "image": 2, "elements": [{"kind": "hand", "description": "Hand holding a dark-red case",
-                                                              "text": None}]}]}
+        cards = [{"timestamp_ms": None, "image": 1, "elements": [{"kind": "product", "description": "Several case colors",
+                                                                   "text": None}]},
+                 {"timestamp_ms": None, "image": 2, "elements": [{"kind": "hand",
+                                                                   "description": "Hand holding a dark-red case",
+                                                                   "text": None}]}]
+        cards += [{"timestamp_ms": None, "image": n, "elements": [{"kind": "product", "description": f"Case card {n}",
+                                                                    "text": None}]} for n in range(3, 9)]
+        model.ask.return_value = {"price_visible": False, "frames": cards}
         planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "gallery.jsonl"))
         observation = Planner.inspect_model.__wrapped__(planner, path, None, None, "Which card should lead?")
         prompt, pictures = model.ask.call_args.args
@@ -1481,6 +1537,13 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertIn("In image 1: product: Several case colors.", observation["detail"])
         self.assertIn("In image 2: hand: Hand holding a dark-red case.", observation["detail"])
         self.assertIs(observation["price_visible"], False)
+        # Sending all eight images is not enough: an image the model skips leaves the gallery unchecked.
+        for skipped in (cards[:2], cards[:7], [{**cards[0], "elements": [{"kind": "other",
+                                                                        "description": "Arm B caused the lift"}]},
+                                              *cards[1:]]):
+            model.ask.return_value = {"price_visible": False, "frames": skipped}
+            with self.subTest(described=len(skipped)), self.assertLogs("agent", level="WARNING"):
+                self.assertIsNone(Planner.inspect_model.__wrapped__(planner, path, None, None, "Which card?"))
         # A single image keeps the plain frame label and the prompt names no gallery.
         single = self.store.ads["ad_63"]["media_path"]
         Planner.inspect_model.__wrapped__(planner, single, None, None, "q")

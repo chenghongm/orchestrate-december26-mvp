@@ -1,6 +1,7 @@
 """Case planner. Numerical decisions never depend on generated prose."""
 import base64
 import json
+import logging
 import math
 import re
 import subprocess
@@ -17,6 +18,8 @@ from experiment_design import experiment_design
 from language import copy_language, matches as language_matches
 from models import frame
 from planning_context import check_peer, design_test, peer_extracts, test_condition
+
+LOGGER = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=16000)
@@ -114,11 +117,14 @@ def screen_element(element):
     return {"kind": element["kind"], "description": description, "text": text}
 
 
-def screen_observation(result, reference, path):
-    """Build an observation from validated frame elements; None if no visual element survives."""
+def screen_observation(result, reference, path, times=(), images=0):
+    """Build an observation from validated frame elements; None if no visual element survives, or if any frame
+    sent (a video timestamp, or a gallery image) is left without a surviving element: an image that was sent but
+    not described has not been checked.
+    """
     if not isinstance(result, dict) or not isinstance(result.get("frames"), list):
         return None
-    parts, texts, dropped = [], [], 0
+    parts, texts, dropped, described = [], [], 0, set()
     for frame_record in result["frames"]:
         if not isinstance(frame_record, dict) or not isinstance(frame_record.get("elements"), list):
             continue
@@ -142,12 +148,24 @@ def screen_observation(result, reference, path):
             kept.append(piece)
         if kept:
             parts.append(f"{label}: " + "; ".join(kept) + ".")
+            if label.startswith("At "):
+                described.update(t for t in times if abs(at - t) <= FRAME_TOLERANCE_MS)
+            elif label.startswith("In image "):
+                described.add(image)
     if not parts:
+        return None
+    expected = set(times) | set(range(1, images + 1) if images > 1 else ())
+    if expected - described:
+        LOGGER.warning("Frame observation for %s left %d of %d sent frames undescribed; treated as unchecked.",
+                       path, len(expected - described), len(expected))
         return None
     price = result.get("price_visible")
     return {"detail": " ".join(parts), "reference": reference, "source_id": path,
             "visible_text": list(dict.fromkeys(texts)), "price_visible": price if isinstance(price, bool) else None,
             "screened_claims": dropped}
+
+
+FRAME_TOLERANCE_MS = 50
 
 
 def combine_price_visible(values):
@@ -365,7 +383,8 @@ class Planner:
                 if eligible and requirements:
                     verdict = approval(requirements, examined, ad)
                     candidate["creative_approval"] = {"status": verdict, "requirements": requirements,
-                                                      "record_backed": clauses["record_backed"], "method": "rule"}
+                                                      "record_backed": clauses["record_backed"],
+                                                      "keep_as_served": clauses["unchanged"], "method": "rule"}
                     if verdict == "unverified" and examined and all(o.get("status") == "verified" for o in examined):
                         judged = self.judge_requirements(requirements, examined, ad)
                         if judged:
@@ -864,7 +883,7 @@ class Planner:
             "is readable, false if the frames show none, null if you cannot tell. Do not infer audio, unsampled "
             f"frames, eligibility, approvals, records, performance or recommendations. {order} "
             f"Elements the reviewer cares about: {focus_terms(question)}", pictures)
-        return screen_observation(result, reference, path)
+        return screen_observation(result, reference, path, times, images)
 
     def creative(self, allocation, observation, question, funded=True, reasons=(), peers=(), metrics=None,
                  signed=None):

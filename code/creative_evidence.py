@@ -69,39 +69,63 @@ def reviewed_windows(dataset, path, windows):
     }
 
 
-SENTENCE = re.compile(r"(?<=[.!?])\s+")
-# A sentence that states the sign-off itself or its scope. The signed record is that evidence; a frame cannot add to it.
+# Sentence ends: not after an initial or common abbreviation ("U.S.", "e.g."), and only before a new sentence.
+SENTENCE = re.compile(r"(?<=[.!?])(?<!\b[A-Z]\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\bvs\.)\s+(?=[A-Z0-9“\"‘'(])")
+# Within a sentence a permission and a demand can share one sentence ("X may remain, but the price requires ...").
+# "While" and "though" split only after a comma: "visible while the wearer is moving" is one condition.
+CLAUSE = re.compile(r"\s*;\s*|,?\s+but\s+|,\s+(?:while|whereas|although|though)\s+", re.I)
+# The state of the paperwork, or an instruction on how to check: the signed record carries these.
+STATUS = re.compile(r"\b(?:pending|booking proposal|follow-up only|superseded|after this report|apply the limit|"
+                    r"check the media)\b", re.I)
+# Wording that makes a clause mandatory. A mandatory clause is always checked, whatever else it says.
+MANDATORY = re.compile(
+    r"\b(?:must|requir\w*|needs?|cannot|can't|do not|does not|is not|are not|not approved|outside|excluded|"
+    r"insufficient|reserved for|is for|legib\w*|readabl\w*)\b|(?<!-)\bonly\b", re.I)
+# A clause that states the sign-off itself or its scope. The signed record is that evidence; a frame cannot add to it.
 RECORD_BACKED = re.compile(
     r"\b(?:signed|sign[- ]?off|handoff|clear(?:ed|ance)|inventory (?:is|was|confirmed)|approved package|"
-    r"apply the limit|separate placement|cross-check|"
-    # Status of the paperwork rather than of the creative: a pending renewal, a proposal, a superseded spec.
-    r"pending|booking proposal|follow-up only|superseded|after this report)\b", re.I)
-# A sentence that asks something of the creative: what it must use, show, keep or leave out.
+    r"separate placement|cross-check)\b", re.I)
+# A clause that asks something of the creative: what it must use, show, keep or leave out.
 CREATIVE_DEMAND = re.compile(
-    r"\b(?:needs?|requires? the (?:shipped )?creative|show|keep|start on|send no|must|use the|uses? (?!the delivered)|"
-    r"visible|not satisfy|outside this booking|not in this booking|cannot use this booking|only the|"
-    # Clearance that names what it covers ("cleared only if the price is legible", "cleared for the silver hero").
-    r"only (?:if|for)|available if|cleared (?:for|the|under)|version cleared|outside (?:its|this) clearance)\b", re.I)
+    r"\b(?:show|keep|start on|send no|use the|uses? (?!the delivered)|visible|"
+    # Clearance that names what it covers ("cleared for the silver hero", "the version cleared under ...").
+    r"available if|cleared (?:for|the|under)|version cleared)\b", re.I)
 PERMISSION = re.compile(r"\bmay\b|\bis fine\b|\bfor (?:production )?reference\b", re.I)
+# Keeping a served element as served is met by the delivered ad by definition; it binds recommended changes only.
+UNCHANGED = re.compile(r"\b(?:stays?|remains?)\s+(?:as served|unchanged)\b", re.I)
+
+
+def classify_clause(clause):
+    """creative, unchanged or record_backed, in that order of precedence after paperwork status."""
+    if STATUS.search(clause):
+        return "record_backed"
+    if UNCHANGED.search(clause):
+        return "unchanged"
+    if MANDATORY.search(clause):
+        return "creative"
+    if PERMISSION.search(clause) or (RECORD_BACKED.search(clause) and not CREATIVE_DEMAND.search(clause)):
+        return "record_backed"
+    return "creative"  # an unrecognised clause is checked rather than assumed
 
 
 def signed_clauses(question, limits):
-    """Split signed placement terms into clauses: creative conditions to check, and clauses the record carries.
+    """Split signed placement terms into clauses: creative conditions to check, clauses the signed record itself
+    carries, and keep-as-served clauses that the delivered ad meets and that bind only recommended changes.
 
     Only the "placement approval requires" sentence of the question is a term; the rest of the question is the
-    request. A clause that states the sign-off, its scope or a permission is backed by the signed record itself.
+    request. Each sentence is split further where a permission and a demand share it.
     """
     sentences = [part.strip() for r in limits if SIGN_OFF.search(r["reason"] or "")
                  for part in SENTENCE.split(r["reason"].strip()) if part.strip()]
     sentences += [part.strip() for part in SENTENCE.split(question)
                   if re.search(r"\bplacement approval requires\b", part, re.I)]
-    creative, record = [], []
+    result = {"creative": [], "record_backed": [], "unchanged": []}
     for sentence in dict.fromkeys(sentences):
-        demand = CREATIVE_DEMAND.search(sentence)
-        backed = (RECORD_BACKED.search(sentence) and not demand) or (PERMISSION.search(sentence) and not
-                                                                     re.search(r"\bmust\b", sentence, re.I))
-        (record if backed else creative).append(sentence)
-    return {"creative": creative, "record_backed": record}
+        for clause in CLAUSE.split(sentence):
+            clause = clause.strip(" ,;")
+            if len(clause.split()) >= 2:
+                result[classify_clause(clause)].append(clause)
+    return {key: list(dict.fromkeys(values)) for key, values in result.items()}
 
 
 def signed_requirements(question, limits):
