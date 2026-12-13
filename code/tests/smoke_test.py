@@ -976,6 +976,168 @@ class WorkflowSmokeTests(unittest.TestCase):
                      "limits", "segments", "arms", "comparisons", "briefs"):
             self.assertEqual(dict(getattr(small, name)), dict(getattr(self.store, name)), name)
 
+    def plan_offline(self, case_id):
+        """Plan one case with the rule fallback (no model), returning request, row and trace."""
+        request = select_requests(self.dataset / "marketing_requests.csv", (case_id,))[0]
+        model = Mock(configured=False)
+        model.ask.return_value = None
+        planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / f"{case_id}.jsonl"))
+        row, trace = planner.analyze(request, interpret(model, request))
+        return request, row, trace
+
+    def test_signed_test_quote_prices_both_arms_and_dates_the_result(self):
+        # ad-limit_13: $22 per arm + $6 setup; 15 per arm at 18 a day from January 28, then two review days.
+        _, row, _ = self.plan_offline("case_88")
+        test, = row["comparisons_json"]
+        self.assertEqual((test["estimated_cost_usd"], test["available_for_test_usd"]), (50.0, 17.0))
+        self.assertEqual((test["fits_budget"], test["fits_deadline"], test["feasible"]), (False, True, False))
+        self.assertEqual(test["timing"]["result_date"], "2026-01-31")
+        self.assertEqual(test["timing"]["test_result_deadline"], "2026-01-31")  # "January 31 result deadline"
+        self.assertEqual(test["needed_to_run"], {"signed": ["$33.0 more test budget"]})
+        self.assertIn("ad-limit_13", test["source_ids"])
+        # ad-limit_25: talent clearance starts December 11, so the result (December 14) misses the December 13 review.
+        _, row, _ = self.plan_offline("case_426")
+        test, = row["comparisons_json"]
+        self.assertEqual((test["estimated_cost_usd"], test["fits_budget"], test["fits_deadline"]), (46.0, True, False))
+        self.assertEqual(test["timing"]["result_date"], "2026-12-14")
+
+    def test_largest_feasible_signed_slot_is_chosen_and_checked_by_the_evaluator(self):
+        # Standard: 24 per arm at 12 a day ends February 26, after the February 25 readout.
+        # Accelerated: 16 per arm in one day, 17 available, $22: the only feasible slot for $30.
+        request, row, trace = self.plan_offline("case_433")
+        test, = row["comparisons_json"]
+        slots = {slot["name"]: slot for slot in test["signed_quote"]["slots"]}
+        self.assertEqual({name: (slot["result_date"], slot["feasible"]) for name, slot in slots.items()},
+                         {"standard": ("2026-02-26", False), "accelerated": ("2026-02-25", True)})
+        self.assertEqual((test["signed_quote"]["selected_slot"], test["estimated_cost_usd"]), ("accelerated", 22.0))
+        extraction = extract_case(request, self.store)
+        self.assertEqual(audit(request, row, trace, self.store, extraction)[0], "PASS")
+
+        def mutated(change):
+            changed = deepcopy(row)
+            change(changed["comparisons_json"][0])
+            return audit(request, changed, trace, self.store, extraction)
+
+        def pick_standard(test):
+            test["signed_quote"]["selected_slot"] = "standard"
+
+        def cheaper(test):
+            test["signed_quote"]["slots"][1]["total_usd"] = 12.0
+            test["signed_quote"]["slots"][1]["cost_usd"] = 12.0
+
+        def superseded(test):
+            test["signed_quote"]["source_id"] = "ad-limit_697"
+
+        def late_deadline(test):
+            test["timing"]["test_result_deadline"] = "2026-02-27"
+
+        for change, message in ((pick_standard, "should select accelerated"), (cheaper, "is misread"),
+                                (superseded, "not the current signed limit record"),
+                                (late_deadline, "is not in the request")):
+            verdict, detail = mutated(change)
+            with self.subTest(change=change.__name__):
+                self.assertEqual(verdict, "FAIL", detail)
+                self.assertIn(message, detail)
+        # Same quote with 13 approved users per arm: no slot fits, and the plan says what would make one fit.
+        _, row, _ = self.plan_offline("case_459")
+        test, = row["comparisons_json"]
+        self.assertFalse(test["feasible"])
+        self.assertEqual(test["needed_to_run"]["accelerated"], ["3 more eligible recipients per arm"])
+
+    def test_request_intent_rules_for_tests_and_creative(self):
+        model = Mock(configured=False)
+        model.ask.return_value = None
+        expected = {"case_426": (True, None),   # "have a result by that review"
+                    "case_85": (False, None),   # reviews a finished A/B report
+                    "case_275": (False, True),  # "test drive" is the outcome, not an experiment
+                    "case_188": (None, True)}   # "if design creates a new still"
+        for case_id, (test, creative) in expected.items():
+            request = select_requests(self.dataset / "marketing_requests.csv", (case_id,))[0]
+            intent = interpret(model, request)
+            with self.subTest(case_id=case_id):
+                if test is not None:
+                    self.assertEqual(intent["test"], test)
+                if creative is not None:
+                    self.assertEqual(intent["creative"], creative)
+
+    def test_named_peer_brand_is_retrieved_for_a_creative_brief(self):
+        from agent import NEW_BRIEF
+        from planning_context import peer_extracts
+        request, row, _ = self.plan_offline("case_275")
+        self.assertEqual([(d["delivery_id"], d["ad_id"]) for d in peer_extracts(self.store, request)],
+                         [("delivery_730", "ad_77"), ("delivery_2211", "ad_78")])
+        peers = [c["source_id"] for c in row["creative_recommendations_json"] if c["element"] == "peer copy and CTA"]
+        self.assertEqual(peers, ["ad_77", "ad_78"])
+        brief, = [c for c in row["creative_recommendations_json"] if c["element"] == "new creative brief"]
+        # Without a model the brief keeps exact catalog facts and leaves the scene to be written.
+        self.assertEqual((brief["brief_status"], brief["brief"]["format"], brief["brief"]["scene"]),
+                         ("catalog_facts_only", "still image", None))
+        # Only explicit requests for a new creative ask for a brief.
+        briefs = [r["case_id"] for r in csv_rows(self.dataset / "marketing_requests.csv")
+                  if NEW_BRIEF.search(r["question"])]
+        self.assertEqual(sorted(briefs), ["case_188", "case_275"])
+
+    def test_brief_keeps_signed_conditions_and_unfunded_creative_stays_copy_only(self):
+        _, row, _ = self.plan_offline("case_188")
+        brief, = row["creative_recommendations_json"]
+        self.assertIn("ad-limit_665", brief["source_ids"])
+        self.assertIn("keep the visible camera cutout", brief["brief"]["must_keep"][0])
+        self.assertIn("ad-limit_665", {ref["source_id"] for ref in row["evidence_refs_json"]})
+        # No allocation and no verified visual: recommend from exact copy, mark the visual unverified, spend nothing.
+        _, row, _ = self.plan_offline("case_216")
+        recommendation, = row["creative_recommendations_json"]
+        self.assertEqual((recommendation["ad_variant_id"], recommendation["element"], recommendation["funded"],
+                          recommendation["visual_status"]), ("ad_195", "copy", False, "unverified"))
+        self.assertTrue(recommendation["proposed_change"].startswith("Hold this creative"))
+
+    def test_copy_language_is_checked_against_the_audience_setting(self):
+        from language import copy_language, matches
+        self.assertEqual(copy_language("ఫ్లిప్‌కార్ట్‌లో కొత్తవారా? యాప్‌లో మొదటి ఆర్డర్ ఆఫర్ చూసి"), (("te",), "Telugu"))
+        self.assertEqual(copy_language("Check the first-order offer in the app and shop the styles")[1], "English")
+        self.assertEqual(copy_language("नया ऑर्डर आज ही करें")[1], "Hindi or Marathi")
+        self.assertIs(matches(("te",), "en-IN"), False)
+        self.assertIs(matches(("en",), "en-IN"), True)
+        self.assertIsNone(matches(None, "en-IN"))
+        _, row, _ = self.plan_offline("case_388")
+        finding = row["comparisons_json"][0]["finding"]
+        self.assertIn("arm_01 copy is Telugu and does not match the audience language setting en-IN", finding)
+        self.assertIn("arm_02 copy is English and matches the audience language setting en-IN", finding)
+        self.assertIn("change of copy language, not of audience language", finding)
+
+    def test_creative_judgement_counts_only_grounded_quotes(self):
+        from evaluation.creative_check import judge
+        observations = [{"status": "verified", "detail": "A hand holds the dark-red case; the camera cutout is visible.",
+                         "visible_text": ["Stack Leatherette"]}]
+        ad = {"ad_copy": "Find the Stack Leatherette case.", "cta": "Shop Now"}
+        requirement = ["Show a real hand holding the dark-red case and keep the visible camera cutout."]
+        for answer, status in (
+            ({"status": "passes", "quotes": ["the camera cutout is visible"], "reason": "Shown."}, "passes"),
+            ({"status": "passes", "quotes": ["a hand holds the case in red"], "reason": "Invented."}, "unverified"),
+            ({"status": "fails", "quotes": [], "reason": "No quote."}, "unverified"),
+            ({"status": "maybe"}, "unverified"),
+        ):
+            model = Mock(configured=True)
+            model.ask.return_value = answer
+            with self.subTest(answer=answer):
+                self.assertEqual(judge(model, requirement, observations, ad)["status"], status)
+        # The planner's own judgement applies the same grounding rule to its quoted evidence.
+        model = Mock(configured=True)
+        planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "judge.jsonl"))
+        model.ask.return_value = {"status": "passes", "evidence": ["camera cutout is visible"], "reason": "Shown."}
+        self.assertEqual(planner.judge_requirements(requirement, observations, ad)["status"], "passes")
+        model.ask.return_value = {"status": "passes", "evidence": ["hand holds a blue case"], "reason": "Invented."}
+        self.assertEqual(planner.judge_requirements(requirement, observations, ad)["status"], "unverified")
+        self.assertIsNone(Planner(self.store, self.dataset, Mock(configured=False), NodeTrace(
+            self.work / "judge-offline.jsonl")).judge_requirements(requirement, observations, ad))
+
+    def test_candidate_without_settled_evidence_is_not_an_unsupported_hold(self):
+        from evaluation.main import Candidate
+        from decimal import Decimal
+        gap = Candidate("scope_1", "ad_1", Decimal(50), unknown=["missing settled outcome report"])
+        known = Candidate("scope_1", "ad_2", Decimal(50), unknown=["projected count rounds to zero"])
+        self.assertTrue(gap.lacks_evidence)
+        self.assertFalse(known.lacks_evidence)
+
     def test_full_run_csv_and_review_coverage(self):
         summary, rows, directory = self.execute("scored", "marketing_requests.csv")
         expected = csv_rows(self.dataset / "marketing_requests.csv")

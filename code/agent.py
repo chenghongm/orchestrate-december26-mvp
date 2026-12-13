@@ -1,5 +1,6 @@
 """Case planner. Numerical decisions never depend on generated prose."""
 import base64
+import json
 import math
 import re
 import subprocess
@@ -9,10 +10,11 @@ from functools import lru_cache
 from pathlib import Path
 
 from constraints import booking_economics, net_value
-from creative_evidence import (NOTES, approval, playback_windows, representative_times, reviewed_windows,
+from creative_evidence import (NOTES, SIGN_OFF, approval, playback_windows, representative_times, reviewed_windows,
                                signed_requirements, window_label)
 from evidence import latest
 from experiment_design import experiment_design
+from language import copy_language, matches as language_matches
 from models import frame
 from planning_context import check_peer, design_test, peer_extracts
 
@@ -26,6 +28,11 @@ def meets_limit(value, status, operator, limit):
 
 # A signed booking that can only be bought whole, at its quoted price.
 SIGNED_BLOCK = re.compile(r"\bindivisible\b|\bfull block price\b|\bno partial (?:placement|block)", re.I)
+# A request to make a new creative ("needs a brief for one new still-image ad"), not a reference to an
+# existing brief ("check the current brief for the placement").
+NEW_BRIEF = re.compile(r"\b(?:(?:a|one) (?:creative )?brief for|(?:write|draft|give|need)s? (?:a |the )?creative brief|"
+                       r"new (?:still|image|video|creative|ad|concept)\b(?! cut)|(?:create|make|design) (?:a |one )?new)",
+                       re.I)
 ONE_BLOCK = re.compile(r"\bat most one (?:complete |whole )?(?:block|booking|reservation)\b", re.I)
 
 
@@ -268,7 +275,17 @@ class Planner:
                         cite(observation["source_id"], observation["detail"])
                 if eligible and requirements:
                     verdict = approval(requirements, examined, ad)
-                    candidate["creative_approval"] = {"status": verdict, "requirements": requirements}
+                    candidate["creative_approval"] = {"status": verdict, "requirements": requirements,
+                                                      "method": "rule"}
+                    if verdict == "unverified" and examined and all(o.get("status") == "verified" for o in examined):
+                        judged = self.judge_requirements(requirements, examined, ad)
+                        if judged:
+                            verdict = judged["status"]
+                            candidate["creative_approval"].update(judged)
+                            for observation in examined:
+                                if observation.get("source_id"):
+                                    cite(observation["source_id"], f"Signed creative requirement {verdict}: "
+                                                                   + " ".join(judged["evidence"]))
                     if verdict != "passes":
                         candidate["reasons"].append("CREATIVE_REQUIREMENT_FAILED" if verdict == "fails" else
                                                     "CREATIVE_ELIGIBILITY_UNVERIFIED")
@@ -277,9 +294,9 @@ class Planner:
             inspect_candidates()
 
         peer_checks = []
-        if "peer" in request["question"].lower() or re.search(r"\bdelivery_\d+\b", request["question"], re.I):
+        if peers := list(peer_extracts(self.store, request)):
             clients = [d for d in deliveries if scope_by_id[d["scope_id"]]["eligible"]]
-            for peer in peer_extracts(self.store, request):
+            for peer in peers:
                 assessment = check_peer(self.store, request, peer, clients)
                 peer_checks.append(assessment)
                 cite(peer["delivery_id"], f"{assessment['brand']} peer delivery. "
@@ -323,6 +340,7 @@ class Planner:
                     findings.append(finding)
                 design = experiment_design(self.store, by_arm, rows, cutoff)
                 changes = ", ".join(design.differences)
+                findings.extend(self.language_findings(by_arm))
                 if "CTA" in design.differences:
                     ctas = [f"{key}: {', '.join(sorted({self.store.ads[d['ad_id']]['cta'] or 'no CTA' for d in ds}))}"
                             for key, ds in sorted(by_arm.items())]
@@ -401,33 +419,71 @@ class Planner:
 
         question = request["question"]
         observation = None
+        # The creative target is the first funded placement, or, when nothing is funded, the best eligible
+        # candidate (preferring one whose delivered asset was verified) so the client still gets a grounded
+        # keep/edit/make recommendation.
+        target, target_candidate, funded_target = None, None, bool(allocations)
+        if allocations:
+            target = allocations[0]
+            target_candidate = next((c for c in candidates if c["ad_id"] == target["ad_variant_id"]
+                                     and c["scope_id"] == target["scope"]["scope_id"]), None)
+        elif intent["creative"]:
+            eligible = [c for c in candidates if not {"NON_CLIENT_AD", "SCOPE_INELIGIBLE"} & set(c["reasons"])]
+            verified = {d["delivery_id"] for d in deliveries
+                        if observations.get(d["delivery_id"], {}).get("status") == "verified"}
+            target_candidate = min(eligible, key=lambda c: (
+                not any(d["delivery_id"] in verified for d in c["deliveries"]),
+                c["ranking"] is None, c["ranking"] if c["ranking"] is not None else 0, c["scope_id"], c["ad_id"]),
+                default=None)
+            if target_candidate:
+                target = {"ad_variant_id": target_candidate["ad_id"], "scope": {"scope_id": target_candidate["scope_id"]}}
         with self.nodes.node(self.inspect, request["case_id"]) as node:
-            if intent["creative"] and allocations:
-                first = allocations[0]
+            if intent["creative"] and target:
                 known = next((observations[d["delivery_id"]] for d in deliveries
-                              if d["scope_id"] == first["scope"]["scope_id"]
-                              and d["ad_id"] == first["ad_variant_id"] and d["delivery_id"] in observations
+                              if d["scope_id"] == target["scope"]["scope_id"]
+                              and d["ad_id"] == target["ad_variant_id"] and d["delivery_id"] in observations
                               and observations[d["delivery_id"]]["status"] == "verified"), None)
-                observation = known or self.inspect(first, deliveries, request)
+                observation = known or self.inspect(target, deliveries, request)
                 if observation:
                     cite(observation["source_id"], observation["detail"])
-                elif self.store.ads[allocations[0]["ad_variant_id"]]["media_path"]:
+                elif self.store.ads[target["ad_variant_id"]]["media_path"]:
                     node.update(status="UNVERIFIED", detail="no_verified_media_observation")
                 else:
                     node.update(status="SKIPPED", detail="text_only_asset")
             else:
-                node.update(status="SKIPPED", detail="no_creative_request_or_funded_candidate")
+                node.update(status="SKIPPED", detail="no_creative_request_or_candidate")
         with self.nodes.node(self.creative, request["case_id"]) as node:
-            if intent["creative"] and allocations:
-                recommendation = self.creative(allocations[0], observation, question)
+            if intent["creative"] and target:
+                peer_context = []
+                if NEW_BRIEF.search(question):
+                    for check in peer_checks:
+                        peer_delivery = self.store.delivery[check["delivery_id"]]
+                        seen = self.inspect_delivery(peer_delivery, request)
+                        if seen.get("status") == "verified" and seen.get("source_id"):
+                            cite(seen["source_id"], f"{check['brand']} peer creative: {seen['detail']}")
+                        peer_context.append({"ad_id": check["ad_variant_id"], "brand": check["brand"],
+                                             "copy": check["copy"], "cta": check["cta"],
+                                             "visual": seen["detail"] if seen.get("status") == "verified" else None,
+                                             "visual_source_id": seen.get("source_id")})
+                # Signed placement conditions for the target placement: what a new creative must keep.
+                signed = {r["limit_id"]: r["reason"] for c in candidates
+                          if c["scope_id"] == target["scope"]["scope_id"]
+                          for r in self.store.ad_constraints(c["scope_id"], c["ad_id"], request["as_of"])
+                          if SIGN_OFF.search(r["reason"] or "")} if NEW_BRIEF.search(question) else {}
+                for limit_id, text in signed.items():
+                    cite(limit_id, text)
+                recommendation = self.creative(target, observation, question, funded=funded_target,
+                                               reasons=target_candidate["reasons"] if target_candidate else (),
+                                               peers=peer_context, metrics=target_candidate and target_candidate["metrics"],
+                                               signed=signed)
                 creative.extend(recommendation)
                 if recommendation and not observation:
-                    ad_id = allocations[0]["ad_variant_id"]
+                    ad_id = target["ad_variant_id"]
                     cite(ad_id, "Ad catalog copy: " + self.store.ads[ad_id]["ad_copy"])
                 if not creative:
                     node.update(status="UNVERIFIED", detail="no_supported_creative_recommendation")
             else:
-                node.update(status="SKIPPED", detail="no_creative_request_or_funded_candidate")
+                node.update(status="SKIPPED", detail="no_creative_request_or_candidate")
         test_pending = False
         with self.nodes.node(self.test, request["case_id"]) as node:
             if intent["test"] and allocations:
@@ -512,6 +568,64 @@ class Planner:
             return -metric["count"] / metric["spend"]
         return -metric["primary"] / metric["spend"] if metric["primary"] > 0 else None
 
+    def judge_requirements(self, requirements, observations, ad):
+        """Judge signed creative requirements against recorded frame observations and catalog copy.
+
+        The model must quote the observation or copy text it relies on; a verdict whose quotes cannot be
+        found in that text falls back to unverified.
+        """
+        if not self.model.configured:
+            return None
+        terms = [part for text in requirements for part in re.split(r"(?<=[.!?])\s+", text)
+                 if re.search(r"\b(?:requir\w*|approv\w*|sign\w*|clear\w*|must|visible|display\w*|show\w*|use)\b",
+                              part, re.I)]
+        facts = [o["detail"] for o in observations if o.get("detail")]
+        facts += [text for o in observations for text in o.get("visible_text", ())]
+        facts += [f"Catalog copy: {ad['ad_copy']}", f"CTA: {ad['cta']}"]
+        answer = self.model.ask(
+            "Decide whether the delivered creative meets each signed placement requirement, using only the "
+            "recorded observations and copy. Return JSON with status (passes, fails or unverified), evidence "
+            "(exact quotes copied from the observations or copy) and reason. Use unverified when the observations "
+            "do not show enough to decide.\nRequirements: " + json.dumps(terms or requirements, ensure_ascii=False)
+            + "\nObservations and copy: " + json.dumps(facts, ensure_ascii=False))
+        if not answer or answer.get("status") not in ("passes", "fails", "unverified"):
+            return None
+        normalized = " ".join(" ".join(facts).split()).casefold()
+        quotes = [q for q in answer.get("evidence", []) if isinstance(q, str) and q.strip()] \
+            if isinstance(answer.get("evidence"), list) else []
+        grounded = [q for q in quotes if " ".join(q.split()).casefold() in normalized]
+        status = answer["status"] if grounded and len(grounded) == len(quotes) else "unverified"
+        return {"status": status, "evidence": grounded, "method": "model judgement of recorded observations",
+                "reason": answer.get("reason") if isinstance(answer.get("reason"), str) else None}
+
+    def language_findings(self, by_arm):
+        """Compare each arm's copy language with its audience language setting."""
+        arms = {}
+        for arm_id, ds in sorted(by_arm.items()):
+            copies = {self.store.ads[d["ad_id"]]["ad_copy"] for d in ds}
+            settings = {self.store.scope_by_id[d["scope_id"]]["language"] for d in ds}
+            detected = {copy_language(copy) for copy in copies}
+            arms[arm_id] = (detected, settings)
+        labels = {arm_id: {label for _, label in detected} for arm_id, (detected, _) in arms.items()}
+        settings = {setting for _, arm_settings in arms.values() for setting in arm_settings}
+        copy_differs = len({frozenset(value) for value in labels.values()}) > 1
+        if not copy_differs and len(settings) < 2:
+            return []
+        parts = []
+        for arm_id, (detected, arm_settings) in arms.items():
+            verdicts = {language_matches(languages, setting) for languages, _ in detected for setting in arm_settings}
+            fit = ("matches" if verdicts == {True} else "does not match" if verdicts == {False}
+                   else "cannot be matched with")
+            parts.append(f"{arm_id} copy is {' / '.join(sorted(labels[arm_id]))} and {fit} the audience "
+                         f"language setting {', '.join(sorted(s or 'unreported' for s in arm_settings))}")
+        finding = "Language check: " + "; ".join(parts) + "."
+        if copy_differs and len(settings) == 1:
+            finding += (" Both arms reached the same language setting, so the caption difference is a change of "
+                        "copy language, not of audience language.")
+        elif len(settings) > 1:
+            finding += " The audience language setting also differs between arms."
+        return [finding]
+
     @staticmethod
     def arm_finding(arm_id, deliveries, m, passed):
         ids = ", ".join(d["delivery_id"] for d in deliveries)
@@ -593,25 +707,94 @@ class Planner:
                     "price_visible": result.get("price_visible") is True}
         return None
 
-    def creative(self, allocation, observation, question):
+    def creative(self, allocation, observation, question, funded=True, reasons=(), peers=(), metrics=None,
+                 signed=None):
         ad_id = allocation["ad_variant_id"]
+        ad = self.store.ads[ad_id]
+        if NEW_BRIEF.search(question):
+            return [self.creative_brief(allocation, observation, question, peers, metrics, signed)]
         if observation and observation.get("proposed_change"):
             return [{"ad_variant_id": ad_id, "element": "video opening", "reference": observation["reference"],
-                     "proposed_change": observation["proposed_change"], "source_id": observation["source_id"]}]
-        ad = self.store.ads[ad_id]
-        if ad["media_path"] and not observation:
+                     "proposed_change": observation["proposed_change"], "source_id": observation["source_id"],
+                     "funded": funded}]
+        status = "" if funded else (f"{ad_id} is not funded today ({', '.join(reasons) or 'no supported placement'}). "
+                                    "Recommend what to keep or fix before it can run; do not recommend spending. ")
+        if observation:
+            element, reference, detail = "observed creative", observation["reference"], observation["detail"]
+        elif ad["ad_copy"]:
+            # The visual asset could not be checked, but the catalog copy and CTA are exact facts.
+            element, reference = "copy", ad["ad_copy"]
+            detail = f"Copy in {ad_id}: {ad['ad_copy']} CTA: {ad['cta'] or 'none'}."
+            if ad["media_path"]:
+                detail += (f" The visual asset {ad['media_path']} could not be verified at the cutoff, so recommend "
+                           "only a copy or CTA change and make no claim about the visuals.")
+        else:
             return []
-        reference = observation["reference"] if observation else ad["ad_copy"]
-        if not reference:
-            return []
-        detail = observation["detail"] if observation else f"Copy in {ad_id}: {reference}"
         suggestion = self.model.ask(
             "Propose one creative recommendation grounded in this observation. Return proposed_change "
-            "as a string. Do not claim a performance effect.\n" + detail + "\nQuestion: " + question)
+            "as a string. Do not claim a performance effect.\n" + status + detail + "\nQuestion: " + question)
         change = suggestion.get("proposed_change") if suggestion else None
-        return [{"ad_variant_id": ad_id, "element": "observed creative" if observation else "copy",
-                 "reference": reference, "proposed_change": change if isinstance(change, str) else
-                 "Keep the observed element in the supported rollout."}]
+        fallback = ("Keep the observed element in the supported rollout." if funded else
+                    "Hold this creative until the listed blocks are resolved; keep the cited element for the next test.")
+        return [{"ad_variant_id": ad_id, "element": element, "reference": reference,
+                 "proposed_change": change if isinstance(change, str) and change.strip() else fallback,
+                 "source_id": observation["source_id"] if observation else ad_id, "funded": funded,
+                 **({} if observation or not ad["media_path"] else {"visual_status": "unverified"})}]
+
+    def creative_brief(self, allocation, observation, question, peers=(), metrics=None, signed=None):
+        """A production brief for one new creative: scene, headline, copy and CTA, with its evidence."""
+        ad_id = allocation["ad_variant_id"]
+        ad = self.store.ads[ad_id]
+        evidence = {ad_id: f"Client copy: {ad['ad_copy']} CTA: {ad['cta']}"}
+        for limit_id, text in (signed or {}).items():
+            evidence[limit_id] = f"Signed placement condition the new creative must keep: {text}"
+        if observation:
+            evidence[observation["source_id"]] = f"Client creative as delivered: {observation['detail']}"
+        for peer in peers:
+            evidence[peer["ad_id"]] = f"{peer['brand']} peer copy: {peer['copy']} CTA: {peer['cta']}"
+            if peer["visual"]:
+                evidence[peer["visual_source_id"]] = f"{peer['brand']} peer visual: {peer['visual']}"
+        if metrics:
+            for report in [*metrics["outcomes"], *metrics["secondary"]]:
+                if report:
+                    evidence[report["report_id"]] = json.dumps(
+                        {k: report.get(k) for k in ("event", "metric", "count", "numerator", "denominator")
+                         if report.get(k) is not None})
+        image = re.search(r"\b(?:still|image|photo|static)\b", question, re.I)
+        video = re.search(r"\b(?:video|cut|opening|reel)\b", question, re.I)
+        fmt_hint = "still image" if image else "video" if video else None
+        answer = self.model.ask(
+            "Write a production brief for one new creative the client could make. Use only the evidence. "
+            "Return JSON with format (still image, video or text), scene (what the viewer sees or hears), "
+            "headline, copy, cta, borrowed_detail (the cited client or peer detail the idea builds on, quoted), "
+            "and source_ids (keys of the evidence you used). Keep every signed placement condition. "
+            "Do not claim a performance effect.\n"
+            f"Requested format: {fmt_hint or 'not stated'}\nQuestion: {question}\nEvidence: "
+            + json.dumps(evidence, ensure_ascii=False))
+        fields = ("format", "scene", "headline", "copy", "cta", "borrowed_detail")
+        if answer and all(isinstance(answer.get(k), str) and answer[k].strip() for k in ("scene", "headline", "cta")):
+            brief = {k: answer[k].strip() if isinstance(answer.get(k), str) and answer[k].strip() else None
+                     for k in fields}
+            used = [i for i in answer.get("source_ids", []) if isinstance(i, str) and i in evidence] \
+                if isinstance(answer.get("source_ids"), list) else []
+            status = "drafted"
+        else:
+            # Without a model, keep only exact catalog facts and leave the scene to be written.
+            first_line = re.split(r"(?<=[.!?])\s+", ad["ad_copy"] or "")[0] or None
+            brief = {"format": fmt_hint, "scene": None, "headline": first_line, "copy": ad["ad_copy"] or None,
+                     "cta": ad["cta"], "borrowed_detail": None}
+            used, status = [ad_id], "catalog_facts_only"
+        if signed:
+            # Signed conditions are carried verbatim, whatever the draft says.
+            brief["must_keep"] = list(signed.values())
+            used = list(dict.fromkeys([*used, *signed]))
+        brief["format"] = brief["format"] or fmt_hint
+        return {"ad_variant_id": None, "base_ad_variant_id": ad_id, "element": "new creative brief",
+                "brief": brief, "brief_status": status,
+                "reference": observation["reference"] if observation else ad["ad_copy"],
+                "source_id": (used or [ad_id])[0], "source_ids": used or [ad_id],
+                "proposed_change": " ".join(f"{k.replace('_', ' ').capitalize()}: {v if isinstance(v, str) else ' '.join(v)}"
+                                            for k, v in brief.items() if v)}
 
     @staticmethod
     def test(request, allocation, remaining, observation, source, scope, deliveries, interpreted_change=None):

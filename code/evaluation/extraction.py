@@ -80,6 +80,10 @@ class Extraction:
     # rule, and conditions on a proposed test (checked separately by the evaluator).
     covered: list = field(default_factory=list)
     test_conditions: list = field(default_factory=list)
+    # Independent verdicts on signed creative requirements, keyed "scope_id|ad_id", and the digest of
+    # the planner observations they were judged from.
+    creative_verdicts: dict = field(default_factory=dict)
+    creative_digest: str | None = None
 
 
 # The brief's success-criteria entries define the primary metric and qualifying outcome.

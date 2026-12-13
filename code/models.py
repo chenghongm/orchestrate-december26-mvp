@@ -155,13 +155,16 @@ def interpret(model, request, brief=""):
     base = {
         "question": question,
         "interpretation_mode": "rules",
-        "test": bool(re.search(r"\b(?:test(?!-mode\b)|experiment)\b", question, re.I)),
-        "creative": bool(re.search(r"creative|open(?:er|ing)|shot|frame|image|video|copy|headline|creative brief",
+        "test": bool(re.search(r"\b(?:test(?!-mode\b|[\s-]+drives?\b)|experiment|both arms|(?:have|get|read) a (?:settled )?result by)\b",
+                                  question, re.I)),
+        "creative": bool(re.search(r"creative|open(?:er|ing)|shot|frame|image|video|copy|headline|creative brief|"
+                                   r"\bnew still\b|\brender\b|\bartwork\b",
                                    question, re.I)),
         "constraints": constraints,
     }
     proposal = model.ask(
-        "Return booleans test and creative and a constraints array. If the question requests a test, "
+        "Return booleans test and creative and a constraints array. test means a new A/B comparison is requested; "
+        "a product test drive or a review of a finished A/B report is not one. If the question requests a test, "
         "also return test_change with source_text (exact request quote), variable (one creative factor), "
         "and treatment (a short concrete change supported by the quote). Keep numerical estimates out of test_change. "
         "Extract explicit requirements only. "
