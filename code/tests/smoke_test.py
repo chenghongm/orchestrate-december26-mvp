@@ -974,15 +974,31 @@ class WorkflowSmokeTests(unittest.TestCase):
             (None, [], None, None),
             (None, ["ad_10"], "a test was proposed for ad_10 instead", None),  # funded ad must not stand in
             (0, ["ad_9", "ad_10"], None, "a test was proposed for ad_10 instead"),
+            (4, [" AD_9 "], "settled count is 4", None),  # case and spacing do not hide the named ad
+            (4, [None], "name no readable base ad", None),  # missing, blank or non-string base ads
+            (4, [""], "name no readable base ad", None),
+            (4, [9], "name no readable base ad", None),
+            (4, [["ad_9"]], "name no readable base ad", None),  # unhashable would have raised before
+            (0, [None], None, "name no readable base ad"),
+            (0, [None, "ad_10"], None, "a test was proposed for ad_10 instead"),
         ):
             failures, review = run(count, proposed_for)
             with self.subTest(count=count, proposed_for=proposed_for):
                 self.assertEqual(len(failures), int(failure is not None), failures)
                 if failure:
                     self.assertIn(failure, failures[0])
-                self.assertEqual(len(review), int(note is not None), review)
+                self.assertEqual(len(review), int(note is not None) + (proposed_for == [None, "ad_10"]), review)
                 if note:
                     self.assertIn(note, review[0])
+        # Malformed rows and conditions go to review instead of raising.
+        for comparisons, condition in (("oops", None), ([None, "x", {"status": "proposed"}], None),
+                                       ([], {"ad_id": None, "requires_settled_count": 0})):
+            failures, review = [], []
+            broken = Extraction(test_conditions=[condition or extraction.test_conditions[0]])
+            candidates = {("scope_1", "ad_9"): Candidate("scope_1", "ad_9", Decimal(100), count=4)}
+            check_test_conditions(broken, candidates, {"comparisons_json": comparisons}, failures, review, {"scope_1"})
+            with self.subTest(comparisons=comparisons, condition=condition):
+                self.assertTrue(failures or review)
 
     def test_conditional_follow_up_test_is_proposed_only_when_the_condition_holds(self):
         met = ("case_55", "case_109", "case_119", "case_124", "case_168", "case_172", "case_281", "case_482",

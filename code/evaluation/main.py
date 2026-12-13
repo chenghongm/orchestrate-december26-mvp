@@ -646,15 +646,27 @@ def check_test_conditions(extraction, candidates, row, failures, review, eligibl
     declining the test when the count is zero is allowed (budget, timing or intent may rule it out). The current
     cohort is the ad's deliveries in eligible case scopes; a pending report is not a zero count.
     """
-    proposed = [c for c in row["comparisons_json"] if c.get("status") == "proposed"]
+    if not extraction.test_conditions:
+        return
+    comparisons = row.get("comparisons_json")
+    if not isinstance(comparisons, list):
+        review.append("The comparisons field is not a list; conditional follow-up tests cannot be checked.")
+        return
+    proposed = [c for c in comparisons if isinstance(c, dict) and c.get("status") == "proposed"]
+    # A proposal whose base ad is missing, blank or not a string cannot be matched to the condition's ad.
+    proposed_ads = [ad_key(c.get("base_ad_variant_id")) for c in proposed]
+    unreadable = proposed_ads.count(None)
     for condition in extraction.test_conditions:
-        ad_id = condition["ad_id"]
-        counts = [c.count for c in candidates.values() if c.ad_id == ad_id
+        ad_id = ad_key(condition.get("ad_id"))
+        if ad_id is None:
+            review.append("A conditional follow-up test names no readable ad; the condition cannot be checked.")
+            continue
+        counts = [c.count for c in candidates.values() if ad_key(c.ad_id) == ad_id
                   and (eligible_scopes is None or c.scope_id in eligible_scopes)]
         established = bool(counts) and all(count is not None for count in counts)
-        met = established and sum(counts) == condition["requires_settled_count"]
-        named = [c for c in proposed if c.get("base_ad_variant_id") == ad_id]
-        others = sorted({c.get("base_ad_variant_id") for c in proposed} - {ad_id})
+        met = established and sum(counts) == condition.get("requires_settled_count")
+        named = [ad for ad in proposed_ads if ad == ad_id]
+        others = sorted({ad for ad in proposed_ads if ad is not None} - {ad_id})
         if named and not established:
             failures.append(f"A follow-up test for {ad_id} was proposed although its settled count is not "
                             "established at the cutoff; the request allows one only at a settled count of zero.")
@@ -665,6 +677,15 @@ def check_test_conditions(extraction, candidates, row, failures, review, eligibl
             message = (f"The request conditions the follow-up test on {ad_id}; a test was proposed for "
                        f"{', '.join(others)} instead.")
             (failures if not met else review).append(message)
+        if unreadable:
+            message = (f"{unreadable} proposed test(s) name no readable base ad, so they cannot be matched to the "
+                       f"request's condition on {ad_id}.")
+            (failures if not met else review).append(message)
+
+
+def ad_key(value):
+    """An ad id compared case- and space-insensitively; None when it is missing, blank or not a string."""
+    return (value.strip().lower() or None) if isinstance(value, str) else None
 
 
 def audit_citations(request, row, source, scopes, deliveries, refs, failures, review):
