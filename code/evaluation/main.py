@@ -642,7 +642,9 @@ def check_test_quote(request, row, source, failures, review):
 def check_test_conditions(extraction, candidates, row, failures, review, eligible_scopes=None):
     """A request may allow a follow-up test for one ad only while its current cohort's settled count is zero.
 
-    The current cohort is the ad's deliveries in eligible case scopes; a pending report is not a zero count.
+    "Only if" makes the zero count a necessary condition, not an obligation: a proposal without it fails, but
+    declining the test when the count is zero is allowed (budget, timing or intent may rule it out). The current
+    cohort is the ad's deliveries in eligible case scopes; a pending report is not a zero count.
     """
     proposed = [c for c in row["comparisons_json"] if c.get("status") == "proposed"]
     for condition in extraction.test_conditions:
@@ -659,9 +661,6 @@ def check_test_conditions(extraction, candidates, row, failures, review, eligibl
         elif named and not met:
             failures.append(f"A follow-up test for {ad_id} was proposed although its settled count is "
                             f"{sum(counts)}; the request allows one only at zero.")
-        elif met and not named:
-            failures.append(f"{ad_id}'s current cohort has a settled count of zero, which is the request's "
-                            "condition for a follow-up test, but none was proposed for it.")
         if others:
             message = (f"The request conditions the follow-up test on {ad_id}; a test was proposed for "
                        f"{', '.join(others)} instead.")

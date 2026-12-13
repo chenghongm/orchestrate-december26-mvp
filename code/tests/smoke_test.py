@@ -970,7 +970,7 @@ class WorkflowSmokeTests(unittest.TestCase):
             (0, ["ad_9"], None, None),
             (4, ["ad_9"], "settled count is 4", None),
             (None, ["ad_9"], "not established at the cutoff", None),  # pending is not zero
-            (0, [], "but none was proposed for it", None),
+            (0, [], None, None),  # "only if" permits the test; declining it is allowed
             (None, [], None, None),
             (None, ["ad_10"], "a test was proposed for ad_10 instead", None),  # funded ad must not stand in
             (0, ["ad_9", "ad_10"], None, "a test was proposed for ad_10 instead"),
@@ -1008,8 +1008,11 @@ class WorkflowSmokeTests(unittest.TestCase):
         substitute = deepcopy(row)
         substitute["comparisons_json"][0]["base_ad_variant_id"] = "ad_47"
         verdict, detail = audit(request, substitute, trace, self.store, extraction)
-        self.assertEqual(verdict, "FAIL")
-        self.assertIn("none was proposed for it", detail)
+        self.assertEqual(verdict, "REVIEW")
+        self.assertIn("proposed for ad_47 instead", detail)
+        declined = deepcopy(row)
+        declined["comparisons_json"] = []
+        self.assertNotIn("follow-up test", audit(request, declined, trace, self.store, extraction)[1])
         request, row, trace = self.plan_offline("case_83")
         extraction = extract_case(request, self.store)
         for ad_id, message in (("ad_75", "not established at the cutoff"), ("ad_76", "proposed for ad_76 instead")):
