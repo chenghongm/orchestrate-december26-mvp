@@ -1,12 +1,13 @@
 """Audit the published decision against the request and cutoff-eligible records."""
 import csv
 import json
+import logging
 import math
 import re
 import sys
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 from pathlib import Path
 
@@ -19,6 +20,8 @@ from evaluation.comparisons import check_comparisons
 from evaluation.extraction import Extraction, extract, merge
 from evidence import Evidence
 from planning_context import peer_extracts
+
+LOGGER = logging.getLogger(__name__)
 
 
 CENT = Decimal("0.01")
@@ -504,16 +507,43 @@ def audit_citations(request, row, source, scopes, deliveries, refs, failures, re
         review.append(f"Unrelated or unverified citations: {', '.join(sorted(unrelated))}.")
 
 
-def report(path, requests, rows, traces, dataset, nodes=None, model=None, workers=4):
+def failed_case(trace):
+    return trace.get("status") == "failed"
+
+
+def report(path, requests, rows, traces, dataset, nodes=None, model=None, workers=4, checkpoint=None):
     independent = Evidence(dataset)
     lines = ["# Case evaluation", "", "| Case | Verdict | Reason |", "|---|---|---|"]
     totals, conflicts, extracted = {}, [], []
     unresolved_cases = semantic_cases = conflict_only_reviews = 0
+    # Semantic extraction is the costly model step; reuse results saved by an interrupted run.
+    saved = checkpoint.load(requests) if checkpoint is not None and model is not None else {}
+    if saved:
+        LOGGER.info("Reusing %d semantic extraction(s) from checkpoint %s.", len(saved), checkpoint.path)
+
+    def extraction_for(pair):
+        request, trace = pair
+        if failed_case(trace):
+            return Extraction()
+        if request["case_id"] in saved:
+            return Extraction(**saved[request["case_id"]])
+        result = extract_case(request, independent, model)
+        if model is not None and checkpoint is not None and result.semantic_available:
+            checkpoint.append(request, asdict(result))
+        return result
+
     with ThreadPoolExecutor(max_workers=workers if model is not None else 1) as executor:
-        extractions = executor.map(lambda request: extract_case(request, independent, model), requests)
+        extractions = executor.map(extraction_for, zip(requests, traces, strict=True))
         for request, row, trace, extraction in zip(requests, rows, traces, extractions, strict=True):
-            details = {}
-            if nodes is None:
+            details = {"additional_conflict_review": 0}
+            if failed_case(trace):
+                verdict = "FAIL"
+                note = (f"Case processing failed ({trace.get('error_type', 'error')}) after "
+                        f"{trace.get('attempts', 1)} attempt(s); no plan was produced, so the case cannot pass.")
+                if nodes is not None:
+                    with nodes.node(audit, request["case_id"]) as node:
+                        node.update(status="FAILED", detail="verdict:FAIL;case_processing_failed")
+            elif nodes is None:
                 verdict, note = audit(request, row, trace, independent, extraction, details)
             else:
                 with nodes.node(audit, request["case_id"]) as node:

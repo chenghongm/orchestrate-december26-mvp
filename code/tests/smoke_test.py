@@ -793,6 +793,75 @@ class WorkflowSmokeTests(unittest.TestCase):
             self.assertEqual([row["case_id"] for row in csv_rows(output)],
                              [row["case_id"] for row in expected])
 
+    def test_failed_case_is_written_as_fail_and_resumed_without_replanning_others(self):
+        directory = self.work / "resume"
+        ids = ("case_37", "case_526", "case_41")
+        original = Planner.analyze
+        calls = []
+
+        def flaky(planner, request, *args, **kwargs):
+            calls.append(request["case_id"])
+            if request["case_id"] == "case_526":
+                raise RuntimeError("simulated case failure")
+            return original(planner, request, *args, **kwargs)
+
+        env = {"OPENAI_API_KEY": "", "ORCHESTRATE_MODEL": ""}
+        with patch.dict(os.environ, env), patch.object(Planner, "analyze", flaky), \
+                self.assertLogs("models", level="WARNING"), self.assertLogs("main", level="INFO") as logs:
+            first = run(self.dataset, self.dataset / "marketing_requests.csv", directory / "output.csv",
+                        directory, case_ids=ids, batch_size=2, case_retries=1)
+        self.assertEqual(first["failed_cases"], ["case_526"])
+        self.assertEqual(calls.count("case_526"), 2)
+        self.assertTrue(any("Batch 2/2" in line for line in logs.output))
+        rows = {row["case_id"]: row for row in csv_rows(directory / "output.csv")}
+        self.assertEqual(list(rows), list(ids))
+        request = select_requests(self.dataset / "marketing_requests.csv", ("case_526",))[0]
+        self.assertEqual(json.loads(rows["case_526"]["allocations_json"]), [])
+        self.assertEqual(float(rows["case_526"]["unallocated_budget_usd"]), float(request["budget_usd"]))
+        verdicts = {line.split("|")[1].strip(): line.split("|")[2].strip()
+                    for line in (directory / "evaluation.md").read_text().splitlines()[4:]}
+        self.assertEqual(verdicts["case_526"], "FAIL")
+        self.assertEqual(first["verdicts"].get("FAIL"), 1)
+
+        calls.clear()
+        with patch.dict(os.environ, env), patch.object(Planner, "analyze", flaky), \
+                self.assertLogs("models", level="WARNING"):
+            second = run(self.dataset, self.dataset / "marketing_requests.csv", directory / "output.csv",
+                         directory, case_ids=ids, case_retries=0)
+        self.assertEqual(second["resumed_cases"], 2)
+        self.assertEqual(calls, ["case_526"])
+        resumed_rows = {row["case_id"]: row for row in csv_rows(directory / "output.csv")}
+        for case_id in ("case_37", "case_41"):
+            self.assertEqual(resumed_rows[case_id], rows[case_id])
+
+        calls.clear()
+        with patch.dict(os.environ, env), patch.object(Planner, "analyze", flaky), \
+                self.assertLogs("models", level="WARNING"):
+            fresh = run(self.dataset, self.dataset / "marketing_requests.csv", directory / "output.csv",
+                        directory, case_ids=ids, case_retries=0, resume=False)
+        self.assertEqual(fresh["resumed_cases"], 0)
+        self.assertEqual(sorted(calls), sorted(ids))
+
+    def test_checkpoint_skips_torn_lines_and_other_contexts(self):
+        from checkpoint import Checkpoint
+        path = self.work / "checkpoint-unit" / "cases.jsonl"
+        request = {"case_id": "case_1", "question": "q"}
+        Checkpoint(path, {"code": "old"}).append(request, {"value": "old"})
+        with path.open("a", encoding="utf-8") as file:
+            file.write('{"case_id": "case_1", "torn')
+        current = Checkpoint(path, {"code": "new"})
+        self.assertEqual(current.load([request]), {})
+        current.append(request, {"value": "new"})
+        self.assertEqual(current.load([request]), {"case_1": {"value": "new"}})
+        self.assertEqual(current.load([{**request, "question": "changed"}]), {})
+
+    def test_chunked_table_reads_match_whole_table_indexes(self):
+        small = Evidence(self.dataset, chunk_rows=7)
+        self.assertEqual(small.version, self.store.version)
+        for name in ("scopes", "scope_by_id", "ads", "deliveries", "delivery", "outcomes", "secondary",
+                     "limits", "segments", "arms", "comparisons", "briefs"):
+            self.assertEqual(dict(getattr(small, name)), dict(getattr(self.store, name)), name)
+
     def test_full_run_csv_and_review_coverage(self):
         summary, rows, directory = self.execute("scored", "marketing_requests.csv")
         expected = csv_rows(self.dataset / "marketing_requests.csv")

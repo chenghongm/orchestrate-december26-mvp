@@ -7,7 +7,7 @@ import random
 import re
 import subprocess
 import time
-from threading import BoundedSemaphore, Lock
+from threading import BoundedSemaphore, Lock, local
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -29,6 +29,7 @@ class Model:
         self.usage = []
         self.errors = []
         self.lock = Lock()
+        self.thread_state = local()
         self.attempts = 0
         self.in_flight = 0
         self.slots = self._slots("ORCHESTRATE_TEXT_CONCURRENCY", 4)
@@ -54,6 +55,16 @@ class Model:
     def progress(self):
         with self.lock:
             return self.attempts, self.in_flight, len(self.usage), len(self.errors)
+
+    def reset_thread_errors(self):
+        self.thread_state.errors = 0
+
+    def thread_errors(self):
+        """Model calls that returned no result on this thread since the last reset."""
+        return getattr(self.thread_state, "errors", 0)
+
+    def _note_thread_error(self):
+        self.thread_state.errors = self.thread_errors() + 1
 
     @property
     def configured(self):
@@ -82,6 +93,7 @@ class Model:
         return None
 
     def _error(self, category, attempts):
+        self._note_thread_error()
         with self.lock:
             self.errors.append({"category": category, "attempts": attempts})
         LOGGER.warning("Model API call failed: reason=%s attempts=%d. Continuing without this model result.",
@@ -91,6 +103,7 @@ class Model:
         with slots:
             for attempt in range(3):
                 if self.disabled:
+                    self._note_thread_error()
                     return None
                 wait = 2 ** attempt + random.random()
                 req = Request(f"{self.url}/chat/completions", json.dumps(payload).encode(),

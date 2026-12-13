@@ -8,11 +8,13 @@ import random
 import sys
 import tempfile
 import time
+from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
 
 from agent import Planner
+from checkpoint import EXTRACTION_FILES, PLANNER_FILES, Checkpoint, fingerprint
 from evidence import Evidence, digest
 from evaluation.main import report
 from logging_config import configure_logging
@@ -26,6 +28,9 @@ FIELDS = ("case_id", "allocations_json", "unallocated_budget_usd", "decision_met
 LOGGER = logging.getLogger(__name__)
 PROGRESS_INTERVAL_SECONDS = 15
 RUN_SUMMARY = {"run_summary": True}
+DEFAULT_BATCH_SIZE = 50
+DEFAULT_CASE_RETRIES = 1
+CHECKPOINT_DIR = ".checkpoint"
 
 
 def rate(numerator, denominator):
@@ -94,16 +99,37 @@ def write_case_outputs(rows, traces, ids, output_path, evaluation_dir):
             file.write(json.dumps(trace, ensure_ascii=False, allow_nan=False) + "\n")
 
 
-def run(dataset, requests_path, output_path, evaluation_dir, workers=8, case_ids=()):
+def failed_case_output(request, error, attempts):
+    """A conservative placeholder plan for a case whose processing raised an exception."""
+    budget = float(request["budget_usd"])
+    error_type = type(error).__name__
+    row = {"case_id": request["case_id"], "allocations_json": [], "unallocated_budget_usd": budget,
+           "decision_metrics_json": [], "creative_recommendations_json": [], "comparisons_json": [],
+           "evidence_refs_json": [{"source_id": request["case_id"],
+                                   "detail": f"Case processing failed ({error_type}); no plan was produced."}],
+           "rationale": f"Case processing failed after {attempts} attempt(s) ({error_type}). No allocation is "
+                        f"recommended and the full ${budget:g} budget is retained. Rerun to resume this case."}
+    trace = {"case_id": request["case_id"], "status": "failed", "error_type": error_type,
+             "error": str(error)[:500], "attempts": attempts,
+             "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")}
+    return row, trace
+
+
+def run(dataset, requests_path, output_path, evaluation_dir, workers=8, case_ids=(),
+        batch_size=DEFAULT_BATCH_SIZE, case_retries=DEFAULT_CASE_RETRIES, resume=True):
     nodes = NodeTrace(evaluation_dir / "node_trace.jsonl")
     LOGGER.info("Node trace: %s", nodes.path.resolve())
     try:
-        return run_workflow(dataset, requests_path, output_path, evaluation_dir, workers, case_ids, nodes)
+        return run_workflow(dataset, requests_path, output_path, evaluation_dir, workers, case_ids, nodes,
+                            batch_size, case_retries, resume)
     finally:
         nodes.write_summary()
 
 
-def run_workflow(dataset, requests_path, output_path, evaluation_dir, workers, case_ids, nodes):
+def run_workflow(dataset, requests_path, output_path, evaluation_dir, workers, case_ids, nodes,
+                 batch_size=DEFAULT_BATCH_SIZE, case_retries=DEFAULT_CASE_RETRIES, resume=True):
+    if batch_size < 1 or case_retries < 0:
+        raise ValueError("Batch size must be positive and case retries must not be negative.")
     with nodes.node(select_requests) as node:
         requests = select_requests(requests_path, case_ids)
         ids = [r["case_id"] for r in requests]
@@ -116,23 +142,45 @@ def run_workflow(dataset, requests_path, output_path, evaluation_dir, workers, c
         if not model.configured:
             node["status"] = "FALLBACK"
             node["detail"] = "model_not_configured"
+    model_identity = {"configured": model.configured, "model": model.name if model.configured else None,
+                      "base_url": model.url if model.configured else None}
+    plans = Checkpoint(evaluation_dir / CHECKPOINT_DIR / "cases.jsonl",
+                       {"kind": "case_plan", "dataset": store.version, "code": fingerprint(PLANNER_FILES),
+                        **model_identity})
+    extractions = Checkpoint(evaluation_dir / CHECKPOINT_DIR / "extractions.jsonl",
+                             {"kind": "semantic_extraction", "dataset": store.version,
+                              "code": fingerprint(EXTRACTION_FILES), **model_identity})
+    if not resume:
+        plans.clear()
+        extractions.clear()
+    results_by_position = {}
+    saved = plans.load(requests)
+    for position, case_id in enumerate(ids):
+        if case_id in saved:
+            results_by_position[position] = (saved[case_id]["row"], saved[case_id]["trace"])
+    resumed = len(results_by_position)
+    if resumed:
+        LOGGER.info("Resumed %d/%d completed cases from checkpoint %s; they will not be planned again.",
+                    resumed, len(requests), plans.path, extra=RUN_SUMMARY)
     planner = Planner(store, dataset, model, nodes)
     LOGGER.info("Model mode: %s.", "API configured" if model.configured else "local fallback", extra=RUN_SUMMARY)
-    LOGGER.info("Processing %d cases in %d request groups with up to %d active case workers.",
-                len(requests), len(set(group_keys)), workers, extra=RUN_SUMMARY)
+    LOGGER.info("Processing %d cases in %d request groups with up to %d active case workers, %d cases per batch.",
+                len(requests) - resumed, len({group_keys[p] for p in range(len(ids)) if p not in results_by_position}),
+                workers, batch_size, extra=RUN_SUMMARY)
+    interpretations, interpretation_errors = {}, {}
+    errors_by_position, attempts_by_position = {}, defaultdict(int)
+    degraded = 0
+    processed = resumed
     with ThreadPoolExecutor(max_workers=workers) as inference, ThreadPoolExecutor(max_workers=workers) as cases:
         def interpret_group(key, request):
             with nodes.node(interpret_group, f"group:{key[:12]}:first_case:{request['case_id']}") as node:
+                model.reset_thread_errors()
                 intent = interpret(model, request, store.briefs.get(request["campaign_id"], ""))
+                interpretation_errors[key] = model.thread_errors()
                 if intent["interpretation_mode"] == "rules":
                     node["status"] = "FALLBACK"
                     node["detail"] = "rules_only"
                 return intent
-
-        interpretations = {}
-        for key, request in zip(group_keys, requests, strict=True):
-            if key not in interpretations:
-                interpretations[key] = inference.submit(interpret_group, key, request)
 
         def plan(pair):
             key, request = pair
@@ -142,63 +190,104 @@ def run_workflow(dataset, requests_path, output_path, evaluation_dir, workers, c
             with nodes.node(interpretations[key].result, scope) as node:
                 intent = interpretations[key].result()
                 node["detail"] = f"group:{key[:12]}"
+            model.reset_thread_errors()
             row, trace = planner.analyze(request, intent, retrieved)
             trace["timestamp_utc"] = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
             trace["interpretation_group"] = key
             trace["dataset_version"] = store.version
+            trace["model_errors"] = model.thread_errors() + interpretation_errors.get(key, 0)
             return row, trace
 
-        futures = {cases.submit(plan, pair): position
-                   for position, pair in enumerate(zip(group_keys, requests, strict=True))}
-        results_by_position = {}
-        pending = set(futures)
-        failures = []
-        next_heartbeat = time.monotonic() + PROGRESS_INTERVAL_SECONDS
-        processed = 0
-        while pending:
-            finished, pending = wait(pending, timeout=max(0, next_heartbeat - time.monotonic()),
-                                     return_when=FIRST_COMPLETED)
-            for future in finished:
-                processed += 1
-                position = futures[future]
-                try:
-                    results_by_position[position] = future.result()
-                except Exception as error:
-                    failures.append(ids[position])
-                    LOGGER.error("Case %s failed: %s.", ids[position], type(error).__name__)
-                if processed == 1 or processed % 10 == 0 or processed == len(requests):
-                    LOGGER.info("Cases processed: %d/%d.", processed, len(requests))
-            if pending and time.monotonic() >= next_heartbeat:
-                attempts, in_flight, responses, errors = model.progress()
-                LOGGER.info("Progress: cases=%d/%d; failed cases=%d; interpretations=%d/%d; "
-                            "model HTTP attempts=%d, in flight=%d, responses=%d, final failures=%d.",
-                            processed, len(requests), len(failures),
-                            sum(job.done() for job in interpretations.values()), len(interpretations),
-                            attempts, in_flight, responses, errors)
-                next_heartbeat = time.monotonic() + PROGRESS_INTERVAL_SECONDS
+        def process(positions):
+            """Plan one batch of cases, checkpointing each success as soon as it finishes."""
+            nonlocal processed, degraded
+            for position in positions:
+                key = group_keys[position]
+                job = interpretations.get(key)
+                if job is None or (job.done() and job.exception() is not None):
+                    interpretations[key] = inference.submit(interpret_group, key, requests[position])
+            futures = {cases.submit(plan, (group_keys[position], requests[position])): position
+                       for position in positions}
+            pending = set(futures)
+            next_heartbeat = time.monotonic() + PROGRESS_INTERVAL_SECONDS
+            while pending:
+                finished, pending = wait(pending, timeout=max(0, next_heartbeat - time.monotonic()),
+                                         return_when=FIRST_COMPLETED)
+                for future in finished:
+                    position = futures[future]
+                    attempts_by_position[position] += 1
+                    try:
+                        row, trace = future.result()
+                    except Exception as error:
+                        errors_by_position[position] = error
+                        LOGGER.error("Case %s failed on attempt %d: %s.", ids[position],
+                                     attempts_by_position[position], type(error).__name__)
+                        continue
+                    errors_by_position.pop(position, None)
+                    results_by_position[position] = (row, trace)
+                    processed += 1
+                    # A plan produced while a model call failed used a fallback; keep it out of the
+                    # checkpoint so that a resumed run plans that case again.
+                    if model.configured and trace["model_errors"]:
+                        degraded += 1
+                    else:
+                        plans.append(requests[position], {"row": row, "trace": trace})
+                    if processed == resumed + 1 or processed % 10 == 0 or processed == len(requests):
+                        LOGGER.info("Cases processed: %d/%d.", processed, len(requests))
+                if pending and time.monotonic() >= next_heartbeat:
+                    attempts, in_flight, responses, errors = model.progress()
+                    LOGGER.info("Progress: cases=%d/%d; failed cases=%d; interpretations=%d/%d; "
+                                "model HTTP attempts=%d, in flight=%d, responses=%d, final failures=%d.",
+                                processed, len(requests), len(errors_by_position),
+                                sum(job.done() for job in interpretations.values()), len(interpretations),
+                                attempts, in_flight, responses, errors)
+                    next_heartbeat = time.monotonic() + PROGRESS_INTERVAL_SECONDS
+
+        todo = [position for position in range(len(requests)) if position not in results_by_position]
+        for start in range(0, len(todo), batch_size):
+            batch = todo[start:start + batch_size]
+            if len(todo) > batch_size:
+                LOGGER.info("Batch %d/%d: %d cases.", start // batch_size + 1,
+                            -(-len(todo) // batch_size), len(batch))
+            process(batch)
+        for retry in range(1, case_retries + 1):
+            if not errors_by_position:
+                break
+            failed = sorted(errors_by_position)
+            LOGGER.warning("Retrying %d failed case(s), round %d/%d: %s.", len(failed), retry, case_retries,
+                           ", ".join(ids[position] for position in failed))
+            for start in range(0, len(failed), batch_size):
+                process(failed[start:start + batch_size])
         attempts, _, responses, model_errors = model.progress()
         LOGGER.info("API summary: request attempts=%d; successful responses=%d; response rate=%s; "
                     "final model failures=%d%s.",
                     attempts, responses, rate(responses, attempts), model_errors,
                     " (no API request sent)" if attempts == 0 else "", extra=RUN_SUMMARY)
-        if failures:
-            LOGGER.error("Case execution summary: succeeded=%d/%d; failed=%d; success rate=%s.",
-                         len(results_by_position), len(requests), len(failures),
-                         rate(len(results_by_position), len(requests)))
-            raise RuntimeError(f"{len(failures)} case(s) failed; no new CSV was written.")
-        results = [results_by_position[position] for position in range(len(requests))]
+    failures = [ids[position] for position in sorted(errors_by_position)]
+    for position, error in errors_by_position.items():
+        results_by_position[position] = failed_case_output(requests[position], error, attempts_by_position[position])
+    if failures:
+        LOGGER.error("Case execution summary: succeeded=%d/%d; failed=%d; success rate=%s. Failed cases are "
+                     "written as FAIL and will be retried by the next run: %s.",
+                     len(requests) - len(failures), len(requests), len(failures),
+                     rate(len(requests) - len(failures), len(requests)), ", ".join(failures))
+    if degraded:
+        LOGGER.warning("%d case(s) completed with a failed model call; they were written but not checkpointed.",
+                       degraded, extra=RUN_SUMMARY)
+    results = [results_by_position[position] for position in range(len(requests))]
     rows, traces = zip(*results, strict=True)
     with nodes.node(write_case_outputs):
         write_case_outputs(rows, traces, ids, output_path, evaluation_dir)
     LOGGER.info("Evaluating %d case outputs.", len(rows))
     with nodes.node(report) as node:
         verdicts = report(evaluation_dir / "evaluation.md", requests, rows, traces, dataset,
-                          nodes=nodes, model=model if model.configured else None)
+                          nodes=nodes, model=model if model.configured else None, checkpoint=extractions)
         node["detail"] = ",".join(f"{status}:{total}" for status, total in sorted(verdicts.items()))
     with nodes.node(usage_report):
         usage_report(evaluation_dir / "usage_report.md", model, len(rows))
     return {"cases": len(rows), "interpretations": len(interpretations), "verdicts": verdicts,
-            "model_calls": len(model.usage)}
+            "model_calls": len(model.usage), "resumed_cases": resumed, "failed_cases": failures,
+            "uncheckpointed_cases": degraded}
 
 
 def load_local_env(path):
@@ -267,9 +356,19 @@ def main():
     parser.add_argument("--selection", choices=("random", "sequential"),
                         help="Sample selection mode; defaults to random with --sample-size.")
     parser.add_argument("--seed", type=int, help="Optional reproducible seed for a random sample.")
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE,
+                        help="Cases submitted per processing batch.")
+    parser.add_argument("--case-retries", type=int, default=DEFAULT_CASE_RETRIES,
+                        help="Extra attempts within this run for a case that raised an error.")
+    parser.add_argument("--fresh", action="store_true",
+                        help="Discard this evaluation directory's checkpoint and plan every case again.")
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be positive")
+    if args.batch_size < 1:
+        parser.error("--batch-size must be positive")
+    if args.case_retries < 0:
+        parser.error("--case-retries must not be negative")
     case_ids = args.case + args.case_ids
     if args.case and args.case_ids:
         parser.error("Use either --case or --case-ids.")
@@ -313,22 +412,25 @@ def main():
             except (FileNotFoundError, RuntimeError) as error:
                 LOGGER.error("%s", error)
                 return 2
-        summary = run(args.dataset, requests_path, output_path, evaluation_dir, args.workers, case_ids)
+        summary = run(args.dataset, requests_path, output_path, evaluation_dir, args.workers, case_ids,
+                      args.batch_size, args.case_retries, resume=not args.fresh)
     except Exception as error:
         if isinstance(error, (ValueError, RuntimeError)):
             LOGGER.error("Workflow failed: %s", error)
         else:
             LOGGER.error("Workflow failed: %s", type(error).__name__)
         raise
-    completed = summary["cases"]
+    total = summary["cases"]
+    completed = total - len(summary["failed_cases"])
     verdicts = summary["verdicts"]
     passed, review, failed = (verdicts.get(status, 0) for status in ("PASS", "REVIEW", "FAIL"))
     LOGGER.info("Workflow completed. Test type: %s; cases completed=%d/%d; execution success rate=%s.",
-                mode, completed, completed, rate(completed, completed), extra=RUN_SUMMARY)
+                mode, completed, total, rate(completed, total), extra=RUN_SUMMARY)
     LOGGER.info("Evaluation summary: pass=%d; review=%d; fail=%d; pass rate=%s.",
-                passed, review, failed, rate(passed, completed), extra=RUN_SUMMARY)
+                passed, review, failed, rate(passed, total), extra=RUN_SUMMARY)
     print(json.dumps(summary), flush=True)
-    return 0
+    # A nonzero status tells a supervising script to rerun; the checkpoint skips finished cases.
+    return 3 if summary["failed_cases"] else 0
 
 
 if __name__ == "__main__":

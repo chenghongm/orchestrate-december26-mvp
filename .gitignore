@@ -22,3 +22,6 @@ __pycache__/
 
 /runs/
 sync-personal.sh
+
+# Resume checkpoints written by runs
+.checkpoint/
