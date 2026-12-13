@@ -81,13 +81,20 @@ class Evidence:
                             target[tuple(row[field] for field in key)].append(row)
                         else:
                             target[row[key]] = row
-        self.version = hasher.hexdigest()
         self.briefs = {}
-        for path in (path / "campaign_briefs").glob("*.md"):
-            content = path.read_text()
+        for brief in sorted((path / "campaign_briefs").glob("*.md")):
+            content = brief.read_text()
+            hasher.update(f"<brief {brief.name}>".encode() + content.encode())
             match = re.search(r"`(campaign_\d+)`", content)
             if match:
                 self.briefs[match.group(1)] = content
+        # Creative files are evidence too: a replaced asset must not reuse an old observation.
+        for media in sorted(p for p in (path / "media").rglob("*") if p.is_file()):
+            hasher.update(f"<media {media.relative_to(path).as_posix()}>".encode())
+            with media.open("rb") as file:
+                for block in iter(lambda: file.read(1 << 20), b""):
+                    hasher.update(block)
+        self.version = hasher.hexdigest()
 
     def case(self, request):
         scopes = self.scopes.get((request["case_id"],), ())

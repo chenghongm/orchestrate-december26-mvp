@@ -78,6 +78,53 @@ def location_excluded(region, question):
         r"(?:exclude|do not fund|no budget for)\s+" + name, question, re.I))
 
 
+# A frame description may state only what is seen. Sentences that judge eligibility, records, approvals,
+# performance or spending are not observations and are removed before the description is used anywhere.
+NON_VISUAL = re.compile(
+    r"\b(?:eligib\w*|sign[- ]?off|approv\w*|record(?:s|ed)?|supplied|provided material|attendance|"
+    r"cannot be (?:verified|determined|established|confirmed)|not (?:verifi|establish|determin)\w*|"
+    r"recommend\w*|should|suggest\w*|launch\w*|go live|fund\w*|budget|allocat\w*|spend (?:more|less)|"
+    r"A/B|experiment\w*|test results?|perform\w*|outperform\w*|convert\w*|conversion|winner|"
+    r"more effective|likely to|will (?:help|increase|improve|drive))\b", re.I)
+QUOTED = re.compile(r"“[^”]*”|\"[^\"]*\"|‘[^’]*’")
+
+
+def screen_observation(result, reference, path):
+    """Keep a model frame description only as visible facts, with typed fields; None if nothing visual remains."""
+    if not isinstance(result, dict) or not isinstance(result.get("detail"), str):
+        return None
+    kept, screened = [], 0
+    for sentence in re.split(r"(?<=[.!?])\s+", result["detail"].strip()):
+        # Quoted on-screen text may contain any word; judge only the describer's own words.
+        if NON_VISUAL.search(QUOTED.sub("", sentence)):
+            screened += 1
+        elif sentence:
+            kept.append(sentence)
+    if not kept:
+        return None
+    text = result.get("visible_text")
+    price = result.get("price_visible")
+    return {"detail": " ".join(kept), "reference": reference, "source_id": path,
+            "visible_text": [v for v in text if isinstance(v, str) and v.strip()] if isinstance(text, list) else [],
+            "price_visible": price if isinstance(price, bool) else None, "screened_claims": screened}
+
+
+def combine_price_visible(values):
+    """True if any frame shows a price, False only if every frame shows none, otherwise unknown."""
+    values = list(values)
+    if any(value is True for value in values):
+        return True
+    return False if values and all(value is False for value in values) else None
+
+
+def focus_terms(question):
+    """Creative elements the request names, without its decision wording."""
+    terms = re.findall(r"\b(?:opening|first (?:frame|seconds?|line)|headline|caption|CTA|call to action|button|"
+                       r"logo|price|offer|product|packaging|hand|person|people|text|overlay|subtitle|"
+                       r"cue|scene|colou?r|background|card|poster|artwork|image|video|frame)s?\b", question, re.I)
+    return ", ".join(dict.fromkeys(t.lower() for t in terms)) or "all visible elements"
+
+
 class Planner:
     def __init__(self, evidence, dataset, model, nodes):
         self.store = evidence
@@ -693,7 +740,8 @@ class Planner:
                         "detail": " ".join(item["detail"] for item in inspected),
                         "reference": ", ".join(item["reference"] for item in inspected),
                         "visible_text": [text for item in inspected for text in item["visible_text"]],
-                        "price_visible": True if any(item["price_visible"] for item in inspected) else None}
+                        "price_visible": combine_price_visible(item["price_visible"] for item in inspected),
+                        "screened_claims": sum(item.get("screened_claims", 0) for item in inspected)}
             detail = "Visual details unverified: the delivered asset or representative frame evidence could not be checked."
         return {"status": "unverified", "detail": detail, "windows": windows, "source_id": path}
 
@@ -716,17 +764,15 @@ class Planner:
                 reference = "image"
         except (OSError, subprocess.SubprocessError):
             return None
-        result = self.model.ask("Describe visible creative facts in every supplied frame. Give exact visible text "
-                                "and the timestamp of each relevant fact. Do not infer audio, unsampled frames, "
-                                "or eligibility. JSON: detail (string or null), visible_text (strings), "
-                                "price_visible (true only if you can read an actual price). "
-                                f"Frame timestamps in order (ms): {times}. Question: {question}", pictures)
-        if result and isinstance(result.get("detail"), str):
-            text = result.get("visible_text")
-            return {"detail": result["detail"], "reference": reference, "source_id": path,
-                    "visible_text": [value for value in text if isinstance(value, str)] if isinstance(text, list) else [],
-                    "price_visible": result.get("price_visible") is True}
-        return None
+        result = self.model.ask("Describe only what is visible in the supplied frames: scenes, people, products, "
+                                "layout, colors and exact on-screen text, with the timestamp of each fact. Do not "
+                                "infer audio, unsampled frames, eligibility, approvals, records, performance or "
+                                "recommendations. JSON: detail (string or null), visible_text (strings), "
+                                "price_visible (true if an actual price is readable, false if the frames show none, "
+                                "null if you cannot tell). "
+                                f"Frame timestamps in order (ms): {times}. Elements the reviewer cares about: "
+                                f"{focus_terms(question)}", pictures)
+        return screen_observation(result, reference, path)
 
     def creative(self, allocation, observation, question, funded=True, reasons=(), peers=(), metrics=None,
                  signed=None):

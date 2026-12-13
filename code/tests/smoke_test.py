@@ -1169,6 +1169,113 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertTrue(gap.lacks_evidence)
         self.assertFalse(known.lacks_evidence)
 
+    def test_checkpoint_keys_cover_imported_code_briefs_and_media(self):
+        import ast
+        import shutil
+        from checkpoint import EXTRACTION_FILES, PLANNER_FILES
+
+        def closure(*entries):
+            seen, todo = set(), list(entries)
+            while todo:
+                name = todo.pop()
+                if name in seen or not (CODE_DIR / name).is_file():
+                    continue
+                seen.add(name)
+                for node in ast.walk(ast.parse((CODE_DIR / name).read_text())):
+                    modules = [node.module] if isinstance(node, ast.ImportFrom) and node.module else \
+                        [alias.name for alias in node.names] if isinstance(node, ast.Import) else []
+                    todo.extend(module.replace(".", "/") + ".py" for module in modules)
+            return seen
+
+        self.assertLessEqual(closure("agent.py", "models.py"), set(PLANNER_FILES))
+        self.assertLessEqual(closure("evaluation/extraction.py", "evaluation/creative_check.py"),
+                             set(EXTRACTION_FILES))
+        # The dataset version covers the campaign briefs and media bytes, not only the tables.
+        copy = self.work / "dataset-copy"
+        copy.mkdir()
+        for item in self.dataset.iterdir():
+            if item.suffix == ".sqlite":
+                (copy / item.name).symlink_to(item)
+        shutil.copytree(self.dataset / "campaign_briefs", copy / "campaign_briefs")
+        shutil.copytree(self.dataset / "media", copy / "media")
+        base = Evidence(copy).version
+        self.assertEqual(base, self.store.version)
+        brief = sorted((copy / "campaign_briefs").glob("*.md"))[0]
+        brief.write_text(brief.read_text() + "\nNew business note.\n")
+        edited_brief = Evidence(copy).version
+        media = sorted(p for p in (copy / "media").rglob("*") if p.is_file())[0]
+        media.write_bytes(media.read_bytes() + b"\0")
+        self.assertEqual(len({base, edited_brief, Evidence(copy).version}), 3)
+
+    def test_usage_report_adds_reused_results_from_an_earlier_run(self):
+        import io
+        from main import reused_usage, usage_report
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "offline-test-placeholder", "ORCHESTRATE_MODEL": "mock-model",
+                                     "OPENAI_BASE_URL": "https://api.openai.com/v1",
+                                     "ORCHESTRATE_INPUT_USD_PER_MILLION": "2",
+                                     "ORCHESTRATE_OUTPUT_USD_PER_MILLION": "10"}):
+            model = Model()
+            body = {"choices": [{"message": {"content": "{}"}}], "usage": {"prompt_tokens": 100, "completion_tokens": 10}}
+            with patch("models.urlopen") as transport:
+                transport.return_value.__enter__.return_value = io.BytesIO(json.dumps(body).encode())
+                model.reset_thread_usage()
+                model.ask("Count me")
+            self.assertEqual(model.thread_usage(), {"calls": 1, "input_tokens": 100, "output_tokens": 10})
+            shared = {"id": "interp-1", "calls": 1, "input_tokens": 1000, "output_tokens": 100}
+            traces = [{"case_id": "case_a", "model_usage": {"plan": {"calls": 2, "input_tokens": 2000,
+                                                                       "output_tokens": 200}, "interpretation": shared}},
+                      {"case_id": "case_b", "model_usage": {"plan": {"calls": 1, "input_tokens": 500,
+                                                                       "output_tokens": 50}, "interpretation": shared}},
+                      {"case_id": "case_c"},  # reused, saved before usage was recorded
+                      {"case_id": "case_d", "model_usage": {"plan": {"calls": 9, "input_tokens": 9,
+                                                                       "output_tokens": 9}}}]  # planned now
+            extraction = {"calls": 1, "input_tokens": 300, "output_tokens": 30, "results": 2, "unrecorded": 0}
+            reused = reused_usage({"case_a": {}, "case_b": {}, "case_c": {}}, traces, extraction)
+            # The shared interpretation is counted once; case_d is in this process's own usage.
+            self.assertEqual(reused, {"calls": 5, "input_tokens": 3800, "output_tokens": 380,
+                                      "results": 5, "unrecorded": 1})
+            path = self.work / "usage-resumed.md"
+            usage_report(path, model, 4, reused)
+        text = path.read_text()
+        self.assertIn("Completed model calls: 6", text)
+        self.assertIn("Input tokens: 3900", text)
+        self.assertIn("Output tokens: 390", text)
+        self.assertIn("- This process: 1 calls, 100 input + 10 output tokens, $0.000300", text)
+        self.assertIn("- Reused from checkpoint (5 results): 5 calls, 3800 input + 380 output tokens, $0.011400", text)
+        self.assertIn("1 reused result(s) were saved before usage was recorded", text)
+        self.assertIn("Estimated cost: $0.011700 ($0.002925 per request)", text)
+
+    def test_frame_descriptions_keep_only_visible_facts(self):
+        from agent import combine_price_visible, screen_observation
+        answer = {"detail": "The card reads “Trace changes by provider and model.” No CTA is visible. "
+                            "No current sign-off or demo attendance records were supplied, so slot eligibility "
+                            "cannot be verified. This version should go live and will help conversions.",
+                  "visible_text": ["Trace changes by provider and model.", 7], "price_visible": "no"}
+        seen = screen_observation(answer, "image", "media/x.jpg")
+        self.assertEqual(seen["detail"], "The card reads “Trace changes by provider and model.” No CTA is visible.")
+        self.assertEqual((seen["screened_claims"], seen["visible_text"], seen["price_visible"]),
+                         (2, ["Trace changes by provider and model."], None))
+        # Quoted on-screen text may use any word: "Eligible" here is what the frame shows.
+        kept = screen_observation({"detail": "The banner reads “Eligible for the Van Grant”."}, "image", "x")
+        self.assertEqual(kept["screened_claims"], 0)
+        for answer in ({"detail": "The A/B test shows arm B performs better."}, {"detail": None}, ["detail"], None):
+            with self.subTest(answer=answer):
+                self.assertIsNone(screen_observation(answer, "image", "x"))
+        # price_visible: any price seen -> True; no price in every frame -> False; otherwise unknown.
+        self.assertEqual([combine_price_visible(v) for v in ([False, False], [False, True], [False, None], [])],
+                         [False, True, None, None])
+        model = Mock(configured=True)
+        planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "vision.jsonl"))
+        model.ask.return_value = {"detail": "A hand holds a red case. No price is shown.", "visible_text": [],
+                                  "price_visible": False}
+        # Call past the method's cache so the mocked answer is used.
+        observation = Planner.inspect_model.__wrapped__(planner, "media/ramp/ai-cost-ownership-2699190287187759.jpg",
+                                                        None, None, "Check the artwork and CTA.")
+        self.assertIs(observation["price_visible"], False)
+        prompt = model.ask.call_args[0][0]
+        self.assertNotIn("Check the artwork and CTA.", prompt)
+        self.assertIn("artwork, cta", prompt)
+
     def test_full_run_csv_and_review_coverage(self):
         summary, rows, directory = self.execute("scored", "marketing_requests.csv")
         expected = csv_rows(self.dataset / "marketing_requests.csv")

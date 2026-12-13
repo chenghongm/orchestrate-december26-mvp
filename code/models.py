@@ -60,6 +60,13 @@ class Model:
     def reset_thread_errors(self):
         self.thread_state.errors = 0
 
+    def reset_thread_usage(self):
+        self.thread_state.usage = {"calls": 0, "input_tokens": 0, "output_tokens": 0}
+
+    def thread_usage(self):
+        """Completed calls and tokens on this thread since the last reset."""
+        return dict(getattr(self.thread_state, "usage", None) or {"calls": 0, "input_tokens": 0, "output_tokens": 0})
+
     def thread_errors(self):
         """Model calls that returned no result on this thread since the last reset."""
         return getattr(self.thread_state, "errors", 0)
@@ -119,8 +126,14 @@ class Model:
                     finally:
                         with self.lock:
                             self.in_flight -= 1
+                    usage = response.get("usage") or {}
                     with self.lock:
-                        self.usage.append(response.get("usage", {}))
+                        self.usage.append(usage)
+                    mine = getattr(self.thread_state, "usage", None)
+                    if mine is not None:
+                        mine["calls"] += 1
+                        mine["input_tokens"] += usage.get("prompt_tokens", 0) or 0
+                        mine["output_tokens"] += usage.get("completion_tokens", 0) or 0
                     return response
                 except HTTPError as error:
                     error.close()

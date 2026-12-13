@@ -13,6 +13,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
+from uuid import uuid4
 
 from agent import Planner
 from checkpoint import EXTRACTION_FILES, PLANNER_FILES, Checkpoint, fingerprint
@@ -66,12 +67,47 @@ def price(name):
         raise ValueError(f"{name} must be a number of USD per million tokens.") from None
 
 
-def usage_report(path, model, count):
-    prompts = sum(x.get("prompt_tokens", 0) for x in model.usage)
-    completions = sum(x.get("completion_tokens", 0) for x in model.usage)
+def add_usage(total, usage):
+    for key in ("calls", "input_tokens", "output_tokens"):
+        total[key] += (usage or {}).get(key, 0) or 0
+    return total
+
+
+def reused_usage(saved, traces, extraction_usage):
+    """Recorded model usage of results reused from the checkpoint rather than produced by this process."""
+    total = {"calls": 0, "input_tokens": 0, "output_tokens": 0, "results": 0, "unrecorded": 0}
+    interpretations = set()
+    for trace in traces:
+        if trace.get("case_id") not in saved:
+            continue
+        total["results"] += 1
+        usage = trace.get("model_usage")
+        if not usage:
+            total["unrecorded"] += 1
+            continue
+        add_usage(total, usage.get("plan"))
+        shared = usage.get("interpretation") or {}
+        if shared.get("id") and shared["id"] not in interpretations:
+            interpretations.add(shared["id"])
+            add_usage(total, shared)
+    add_usage(total, extraction_usage)
+    total["results"] += extraction_usage.get("results", 0)
+    total["unrecorded"] += extraction_usage.get("unrecorded", 0)
+    return total
+
+
+def usage_report(path, model, count, reused=None):
+    reused = reused or {"calls": 0, "input_tokens": 0, "output_tokens": 0, "results": 0, "unrecorded": 0}
+    now_in = sum(x.get("prompt_tokens", 0) for x in model.usage)
+    now_out = sum(x.get("completion_tokens", 0) for x in model.usage)
+    prompts, completions = now_in + reused["input_tokens"], now_out + reused["output_tokens"]
+    calls = len(model.usage) + reused["calls"]
     input_price, output_price = price("ORCHESTRATE_INPUT_USD_PER_MILLION"), price("ORCHESTRATE_OUTPUT_USD_PER_MILLION")
     priced = input_price is not None and output_price is not None
-    total = (prompts * input_price + completions * output_price) / 1e6 if priced else None
+
+    def cost(tokens_in, tokens_out):
+        return (tokens_in * input_price + tokens_out * output_price) / 1e6
+
     availability = ("Not configured. Local fallback; missing " + ", ".join(model.missing_settings)
                     if model.missing_settings else
                     "Disabled during run: " + model.disabled if model.disabled else "Configured")
@@ -80,22 +116,36 @@ def usage_report(path, model, count):
     else:
         provider = "Provider: None (local rules)\n\nModel: None\n\n"
     if priced:
+        total = cost(prompts, completions)
         pricing = (f"Pricing basis: ${input_price:g} per million input tokens; "
                    f"${output_price:g} per million output tokens.\n\n"
                    f"Cost formula: (input tokens x ${input_price:g} + output tokens x ${output_price:g}) / 1,000,000. "
                    "Cached-input discounts are not applied, so this is an upper estimate.\n\n")
-        cost = f"${total:.6f} (${total / count:.6f} per request)"
+        estimate = f"${total:.6f} (${total / count:.6f} per request)"
     else:
         pricing = "Pricing basis: Unavailable (set ORCHESTRATE_INPUT_USD_PER_MILLION and ORCHESTRATE_OUTPUT_USD_PER_MILLION).\n\n"
-        cost = "Unavailable."
+        estimate = "Unavailable."
+    breakdown = ""
+    if reused["results"]:
+        def part(label, n, tin, tout):
+            money = f", ${cost(tin, tout):.6f}" if priced else ""
+            return f"- {label}: {n} calls, {tin} input + {tout} output tokens{money}\n"
+        breakdown = ("Usage covers every result in this output, including results reused from the checkpoint "
+                     "of an earlier run:\n\n"
+                     + part("This process", len(model.usage), now_in, now_out)
+                     + part(f"Reused from checkpoint ({reused['results']} results)", reused["calls"],
+                            reused["input_tokens"], reused["output_tokens"]) + "\n")
+        if reused["unrecorded"]:
+            breakdown += (f"{reused['unrecorded']} reused result(s) were saved before usage was recorded, so the "
+                          "totals understate their cost.\n\n")
     path.write_text(
         f"# Usage report\n\nRequests: {count}\n\n{provider}"
-        f"API availability: {availability}\n\n"
-        f"Completed model calls: {len(model.usage)}\n\n"
+        f"API availability: {availability}\n\n{breakdown}"
+        f"Completed model calls: {calls}\n\n"
         f"Recorded call failures: {len(model.errors)}\n\n"
         f"Input tokens: {prompts}\n\nOutput tokens: {completions}\n\n"
         f"Total tokens: {prompts + completions} ({(prompts + completions) / count:.2f} per request)\n\n"
-        f"{pricing}Estimated cost: {cost}\n", encoding="utf-8")
+        f"{pricing}Estimated cost: {estimate}\n", encoding="utf-8")
 
 
 def select_requests(requests_path, case_ids=(), sample_size=None, selection=None, seed=None):
@@ -212,14 +262,17 @@ def run_workflow(dataset, requests_path, output_path, evaluation_dir, workers, c
                 workers, batch_size, extra=RUN_SUMMARY)
     interpretations, interpretation_errors = {}, {}
     errors_by_position, attempts_by_position = {}, defaultdict(int)
+    interpretation_usage = {}
     degraded = 0
     processed = resumed
     with ThreadPoolExecutor(max_workers=workers) as inference, ThreadPoolExecutor(max_workers=workers) as cases:
         def interpret_group(key, request):
             with nodes.node(interpret_group, f"group:{key[:12]}:first_case:{request['case_id']}") as node:
                 model.reset_thread_errors()
+                model.reset_thread_usage()
                 intent = interpret(model, request, store.briefs.get(request["campaign_id"], ""))
                 interpretation_errors[key] = model.thread_errors()
+                interpretation_usage[key] = {"id": uuid4().hex, **model.thread_usage()}
                 if intent["interpretation_mode"] == "rules":
                     node["status"] = "FALLBACK"
                     node["detail"] = "rules_only"
@@ -234,7 +287,11 @@ def run_workflow(dataset, requests_path, output_path, evaluation_dir, workers, c
                 intent = interpretations[key].result()
                 node["detail"] = f"group:{key[:12]}"
             model.reset_thread_errors()
+            model.reset_thread_usage()
             row, trace = planner.analyze(request, intent, retrieved)
+            # Tokens that produced this case: its own calls, and its group's shared interpretation (by ID).
+            trace["model_usage"] = {"plan": model.thread_usage(),
+                                    "interpretation": interpretation_usage.get(key)}
             trace["timestamp_utc"] = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
             trace["interpretation_group"] = key
             trace["dataset_version"] = store.version
@@ -323,11 +380,14 @@ def run_workflow(dataset, requests_path, output_path, evaluation_dir, workers, c
         write_case_outputs(rows, traces, ids, output_path, evaluation_dir)
     LOGGER.info("Evaluating %d case outputs.", len(rows))
     with nodes.node(report) as node:
+        extraction_usage = {}
         verdicts = report(evaluation_dir / "evaluation.md", requests, rows, traces, dataset,
-                          nodes=nodes, model=model if model.configured else None, checkpoint=extractions)
+                          nodes=nodes, model=model if model.configured else None, checkpoint=extractions,
+                          usage=extraction_usage)
         node["detail"] = ",".join(f"{status}:{total}" for status, total in sorted(verdicts.items()))
     with nodes.node(usage_report):
-        usage_report(evaluation_dir / "usage_report.md", model, len(rows))
+        usage_report(evaluation_dir / "usage_report.md", model, len(rows),
+                     reused_usage(saved, traces, extraction_usage))
     return {"cases": len(rows), "interpretations": len(interpretations), "verdicts": verdicts,
             "model_calls": len(model.usage), "resumed_cases": resumed, "failed_cases": failures,
             "uncheckpointed_cases": degraded}

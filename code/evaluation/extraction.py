@@ -84,6 +84,8 @@ class Extraction:
     # the planner observations they were judged from.
     creative_verdicts: dict = field(default_factory=dict)
     creative_digest: str | None = None
+    # Model calls and tokens spent producing this extraction, across runs that reused it.
+    model_usage: dict | None = None
 
 
 # The brief's success-criteria entries define the primary metric and qualifying outcome.

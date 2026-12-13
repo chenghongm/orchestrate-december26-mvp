@@ -8,11 +8,12 @@ from threading import Lock
 
 LOGGER = logging.getLogger(__name__)
 CODE_DIR = Path(__file__).resolve().parent
-# Files whose content determines a case plan. A change to any of them invalidates saved plans.
+# Files whose content determines a case plan or a saved extraction. A change to any of them invalidates the
+# saved results; tests check that each list covers every project module its entry points import.
 PLANNER_FILES = ("agent.py", "constraints.py", "creative_evidence.py", "evidence.py", "experiment_design.py",
-                 "models.py", "planning_context.py", "observations.json")
-# Files whose content determines the evaluator's semantic extraction.
-EXTRACTION_FILES = ("evaluation/extraction.py", "constraints.py", "models.py")
+                 "language.py", "models.py", "planning_context.py", "observations.json")
+EXTRACTION_FILES = ("evaluation/extraction.py", "evaluation/creative_check.py", "constraints.py",
+                    "creative_evidence.py", "evidence.py", "models.py", "observations.json")
 
 
 def fingerprint(names):

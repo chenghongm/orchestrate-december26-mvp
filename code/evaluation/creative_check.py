@@ -7,8 +7,9 @@ question of the model. A verdict counts only when every quote it relies on appea
 import hashlib
 import json
 import re
+from collections import defaultdict
 
-from creative_evidence import playback_windows
+from creative_evidence import approval, playback_windows, reviewed_windows, signed_requirements
 
 REQUIREMENT_TERMS = re.compile(r"\b(?:requir\w*|approv\w*|sign\w*|clear\w*|must|visible|display\w*|show\w*|use)\b",
                                re.I)
@@ -75,3 +76,38 @@ def judge(model, requirements, observations, ad):
     return {"status": "fails" if "fails" in statuses else "passes" if statuses == {"passes"} else "unverified",
             "quotes": list(dict.fromkeys(q for _, quotes in parts for q in quotes)),
             "reason": answer.get("reason") if isinstance(answer.get("reason"), str) else None}
+
+
+def current_limits(source, scope_id, ad_id, cutoff):
+    """The most recently effective, then most recently reported, ad limit records at the cutoff."""
+    visible = [r for r in source.limits.get((scope_id, ad_id), ())
+               if r["reported_on"] <= cutoff and r["effective_on"] <= cutoff]
+    version = max(((r["effective_on"], r["reported_on"]) for r in visible), default=None)
+    return [r for r in visible if (r["effective_on"], r["reported_on"]) == version]
+
+
+def creative_verdicts(request, trace, source, model):
+    """Judge each eligible candidate's signed creative requirements that the offline rules cannot settle."""
+    cutoff = request["as_of"]
+    scopes, deliveries = source.case(request)
+    groups = defaultdict(list)
+    for delivery in deliveries:
+        groups[delivery["scope_id"], delivery["ad_id"]].append(delivery)
+    eligible_scopes = {scope["scope_id"] for scope in scopes if scope["eligible"]}
+    verdicts = {}
+    for (scope_id, ad_id), ds in sorted(groups.items()):
+        ad = source.ads.get(ad_id)
+        if (scope_id not in eligible_scopes or not ad or ad["ad_source"] != "campaign"
+                or ad["campaign_id"] != request["campaign_id"]):
+            continue
+        terms = signed_requirements(request["question"], current_limits(source, scope_id, ad_id, cutoff))
+        if not terms:
+            continue
+        facts = [reviewed_windows(source.dataset, ad["media_path"], playback_windows(source, d["delivery_id"], cutoff))
+                 for d in ds] if ad["media_path"] else []
+        if approval(terms, facts if all(facts) else [], ad) in ("passes", "fails"):
+            continue
+        observations = recorded_observations(source, cutoff, trace, ad, ds)
+        if observations:
+            verdicts[f"{scope_id}|{ad_id}"] = judge(model, terms, observations, ad)
+    return verdicts

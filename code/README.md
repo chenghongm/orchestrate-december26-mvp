@@ -124,13 +124,15 @@ stdout 输出 JSON 摘要 + 节点耗时排行；更新 runs/latest-run.json；�
 
 | Situation | What happens |
 |---|---|
-| Rerun after an interruption or failure | Cases with the same request, dataset version, planner code and model settings are reused from `.checkpoint/` |
+| Rerun after an interruption or failure | Cases with the same request, dataset version (tables, campaign briefs and media bytes), planner code and model settings are reused from `.checkpoint/`; saved extractions likewise |
 | A case finished but one of its model calls failed | Written to the CSV, not checkpointed, planned again next run |
 | A case still fails after `--case-retries` | Placeholder row (no allocation, full budget retained), FAIL verdict, exit status 3 |
 | `--fresh` | Discard the checkpoint and plan every case again |
 | Subset run | Uses a new directory each time; pass the same `--evaluation-dir` to resume it |
 
-Keep `.checkpoint/` out of `code.zip`. Evidence indexes stay in memory once built.
+Keep `.checkpoint/` out of `code.zip`. Evidence indexes stay in memory once built. The code part of the key is `PLANNER_FILES` / `EXTRACTION_FILES` in checkpoint.py; a test fails if either misses a module its entry points import.
+
+usage_report.md covers every result in the output. After a resume it adds the usage recorded with each reused plan, shared interpretation (counted once) and extraction to this process's usage, and lists both parts.
 
 ## Model configuration
 
@@ -176,6 +178,8 @@ Rules that are easy to get wrong:
 - An attribution claim needs a causal verb. "Alone" and "solely" only strengthen one, and "attributed install" or "attribution window" are measurement terms.
 - "Test drive" and reviews of a finished A/B report do not request a new test.
 - A model judgement of creative counts only if every quote it relies on appears in the recorded observations or copy.
+- A model frame description keeps only visible facts: sentences (outside quoted on-screen text) about eligibility, sign-off, records, recommendations, spending, tests or performance are removed, and nothing is kept if no visual fact remains. `price_visible` is true, false (no price in any frame) or unknown.
+- The vision prompt gets only the creative elements the request names, not the request's decision wording.
 
 Standalone evaluator:
 

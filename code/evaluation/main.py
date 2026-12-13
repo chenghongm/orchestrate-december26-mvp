@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 from pathlib import Path
+from threading import Lock
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -17,7 +18,7 @@ if __package__ in (None, ""):
 from constraints import booking_economics
 from creative_evidence import approval, playback_windows, reviewed_windows, signed_requirements
 from evaluation.comparisons import check_comparisons
-from evaluation.creative_check import inspection_digest, judge, recorded_observations
+from evaluation.creative_check import creative_verdicts, current_limits, inspection_digest
 from evaluation.extraction import BLOCK_RESTATEMENT, SENTENCES, Extraction, extract, merge
 from evidence import Evidence
 from planning_context import peer_extracts
@@ -297,33 +298,6 @@ def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reserva
     return c
 
 
-def creative_verdicts(request, trace, source, model):
-    """Judge each eligible candidate's signed creative requirements that the offline rules cannot settle."""
-    cutoff = request["as_of"]
-    scopes, deliveries = source.case(request)
-    groups = defaultdict(list)
-    for delivery in deliveries:
-        groups[delivery["scope_id"], delivery["ad_id"]].append(delivery)
-    eligible_scopes = {scope["scope_id"] for scope in scopes if scope["eligible"]}
-    verdicts = {}
-    for (scope_id, ad_id), ds in sorted(groups.items()):
-        ad = source.ads.get(ad_id)
-        if (scope_id not in eligible_scopes or not ad or ad["ad_source"] != "campaign"
-                or ad["campaign_id"] != request["campaign_id"]):
-            continue
-        terms = signed_requirements(request["question"], current_limits(source, scope_id, ad_id, cutoff))
-        if not terms:
-            continue
-        facts = [reviewed_windows(source.dataset, ad["media_path"], playback_windows(source, d["delivery_id"], cutoff))
-                 for d in ds] if ad["media_path"] else []
-        if approval(terms, facts if all(facts) else [], ad) in ("passes", "fails"):
-            continue
-        observations = recorded_observations(source, cutoff, trace, ad, ds)
-        if observations:
-            verdicts[f"{scope_id}|{ad_id}"] = judge(model, terms, observations, ad)
-    return verdicts
-
-
 def extract_case(request, source, model=None):
     scopes, deliveries = source.case(request)
     ids = {d["delivery_id"] for d in deliveries}
@@ -525,14 +499,6 @@ def audit(request, row, trace, source, extraction=None, diagnostics=None):
 
 
 SIGNED_BLOCK = re.compile(r"\bindivisible\b|\bfull block price\b|\bno partial (?:placement|block)", re.I)
-
-
-def current_limits(source, scope_id, ad_id, cutoff):
-    """The most recently effective, then most recently reported, ad limit records at the cutoff."""
-    visible = [r for r in source.limits.get((scope_id, ad_id), ())
-               if r["reported_on"] <= cutoff and r["effective_on"] <= cutoff]
-    version = max(((r["effective_on"], r["reported_on"]) for r in visible), default=None)
-    return [r for r in visible if (r["effective_on"], r["reported_on"]) == version]
 
 
 def check_blocks(request, source, candidates, funded, slot_limit, failures, review):
@@ -750,13 +716,16 @@ def failed_case(trace):
     return trace.get("status") == "failed"
 
 
-def report(path, requests, rows, traces, dataset, nodes=None, model=None, workers=4, checkpoint=None):
+def report(path, requests, rows, traces, dataset, nodes=None, model=None, workers=4, checkpoint=None, usage=None):
+    """Write the verdict table. When usage is a dict, it receives the recorded model usage of extractions reused
+    from the checkpoint (calls, input_tokens, output_tokens, results, unrecorded)."""
     independent = Evidence(dataset)
     lines = ["# Case evaluation", "", "| Case | Verdict | Reason |", "|---|---|---|"]
     totals, conflicts, extracted = {}, [], []
     unresolved_cases = semantic_cases = conflict_only_reviews = 0
     # Semantic extraction is the costly model step; reuse results saved by an interrupted run.
     saved = checkpoint.load(requests) if checkpoint is not None and model is not None else {}
+    usage_lock = Lock()
     if saved:
         LOGGER.info("Reusing %d semantic extraction(s) from checkpoint %s.", len(saved), checkpoint.path)
 
@@ -765,7 +734,10 @@ def report(path, requests, rows, traces, dataset, nodes=None, model=None, worker
         if failed_case(trace):
             return Extraction()
         reused = request["case_id"] in saved
+        if model is not None:
+            model.reset_thread_usage()
         result = Extraction(**saved[request["case_id"]]) if reused else extract_case(request, independent, model)
+        earlier = dict(result.model_usage) if reused and result.model_usage else None
         changed = not reused
         if model is not None:
             digest = inspection_digest(trace)
@@ -773,6 +745,17 @@ def report(path, requests, rows, traces, dataset, nodes=None, model=None, worker
                 # The planner's observations changed (or were never judged): judge them again.
                 result.creative_verdicts = creative_verdicts(request, trace, independent, model)
                 result.creative_digest, changed = digest, True
+            spent = model.thread_usage()
+            if isinstance(spent, dict):  # a stand-in model may not count usage
+                result.model_usage = {key: (earlier or {}).get(key, 0) + spent.get(key, 0)
+                                      for key in ("calls", "input_tokens", "output_tokens")}
+        if reused and usage is not None:
+            with usage_lock:
+                usage["results"] = usage.get("results", 0) + 1
+                if earlier is None:
+                    usage["unrecorded"] = usage.get("unrecorded", 0) + 1
+                for key in ("calls", "input_tokens", "output_tokens"):
+                    usage[key] = usage.get(key, 0) + (earlier or {}).get(key, 0)
         if changed and model is not None and checkpoint is not None and result.semantic_available:
             checkpoint.append(request, asdict(result))
         return result

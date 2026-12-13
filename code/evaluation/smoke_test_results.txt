@@ -1,8 +1,9 @@
 test_brief_keeps_signed_conditions_and_unfunded_creative_stays_copy_only (__main__.WorkflowSmokeTests.test_brief_keeps_signed_conditions_and_unfunded_creative_stays_copy_only) ... ok
 test_candidate_without_settled_evidence_is_not_an_unsupported_hold (__main__.WorkflowSmokeTests.test_candidate_without_settled_evidence_is_not_an_unsupported_hold) ... ok
-test_checkpoint_skips_torn_lines_and_other_contexts (__main__.WorkflowSmokeTests.test_checkpoint_skips_torn_lines_and_other_contexts) ... Checkpoint /var/folders/3w/n8kcws0x50dc59vpy6nwwlnr0000gn/T/tmpvulyer7q/checkpoint-unit/cases.jsonl: skipped 1 unreadable line(s).
-Checkpoint /var/folders/3w/n8kcws0x50dc59vpy6nwwlnr0000gn/T/tmpvulyer7q/checkpoint-unit/cases.jsonl: skipped 1 unreadable line(s).
-Checkpoint /var/folders/3w/n8kcws0x50dc59vpy6nwwlnr0000gn/T/tmpvulyer7q/checkpoint-unit/cases.jsonl: skipped 1 unreadable line(s).
+test_checkpoint_keys_cover_imported_code_briefs_and_media (__main__.WorkflowSmokeTests.test_checkpoint_keys_cover_imported_code_briefs_and_media) ... ok
+test_checkpoint_skips_torn_lines_and_other_contexts (__main__.WorkflowSmokeTests.test_checkpoint_skips_torn_lines_and_other_contexts) ... Checkpoint /var/folders/3w/n8kcws0x50dc59vpy6nwwlnr0000gn/T/tmpm32ixmox/checkpoint-unit/cases.jsonl: skipped 1 unreadable line(s).
+Checkpoint /var/folders/3w/n8kcws0x50dc59vpy6nwwlnr0000gn/T/tmpm32ixmox/checkpoint-unit/cases.jsonl: skipped 1 unreadable line(s).
+Checkpoint /var/folders/3w/n8kcws0x50dc59vpy6nwwlnr0000gn/T/tmpm32ixmox/checkpoint-unit/cases.jsonl: skipped 1 unreadable line(s).
 ok
 test_chunked_table_reads_match_whole_table_indexes (__main__.WorkflowSmokeTests.test_chunked_table_reads_match_whole_table_indexes) ... ok
 test_cli_persists_and_emits_runtime_logs (__main__.WorkflowSmokeTests.test_cli_persists_and_emits_runtime_logs) ... ok
@@ -10,6 +11,7 @@ test_cli_sample_does_not_replace_full_run_artifacts (__main__.WorkflowSmokeTests
 test_comparison_rejects_corrupted_raw_arm_numbers (__main__.WorkflowSmokeTests.test_comparison_rejects_corrupted_raw_arm_numbers) ... ok
 test_complete_block_rule_is_checked_against_signed_bookings (__main__.WorkflowSmokeTests.test_complete_block_rule_is_checked_against_signed_bookings) ... ok
 test_completed_comparison_findings_mutations_and_legitimate_omissions (__main__.WorkflowSmokeTests.test_completed_comparison_findings_mutations_and_legitimate_omissions) ... ok
+test_connection_resets_are_retried_inside_the_model_call (__main__.WorkflowSmokeTests.test_connection_resets_are_retried_inside_the_model_call) ... ok
 test_copy_language_is_checked_against_the_audience_setting (__main__.WorkflowSmokeTests.test_copy_language_is_checked_against_the_audience_setting) ... ok
 test_creative_judgement_counts_only_grounded_quotes (__main__.WorkflowSmokeTests.test_creative_judgement_counts_only_grounded_quotes) ... ok
 test_creative_payloads_are_screened_before_targeted_rollout (__main__.WorkflowSmokeTests.test_creative_payloads_are_screened_before_targeted_rollout) ... ok
@@ -21,15 +23,16 @@ test_env_file_errors_stop_both_entry_points_before_any_model_call (__main__.Work
 test_evaluator_detects_decision_mutations_without_planner_trace (__main__.WorkflowSmokeTests.test_evaluator_detects_decision_mutations_without_planner_trace) ... ok
 test_evaluator_exclusion_polarity_and_partial_clause_coverage (__main__.WorkflowSmokeTests.test_evaluator_exclusion_polarity_and_partial_clause_coverage) ... ok
 test_evaluator_reconciles_equivalence_and_records_material_conflict (__main__.WorkflowSmokeTests.test_evaluator_reconciles_equivalence_and_records_material_conflict) ... ok
-test_failed_case_is_written_as_fail_and_resumed_without_replanning_others (__main__.WorkflowSmokeTests.test_failed_case_is_written_as_fail_and_resumed_without_replanning_others) ... NODE END node=audit status=FAILED scope=case_526 id=33 timestamp_utc=2026-12-13T02:31:46.364Z function=evaluation.main.audit duration_ms=0.029 detail=verdict:FAIL;case_processing_failed
+test_failed_case_is_written_as_fail_and_resumed_without_replanning_others (__main__.WorkflowSmokeTests.test_failed_case_is_written_as_fail_and_resumed_without_replanning_others) ... NODE END node=audit status=FAILED scope=case_526 id=33 timestamp_utc=2026-12-13T03:29:27.322Z function=evaluation.main.audit duration_ms=0.026 detail=verdict:FAIL;case_processing_failed
 Case case_526 failed on attempt 1: RuntimeError.
 Case execution summary: succeeded=2/3; failed=1; success rate=66.7%. Failed cases are written as FAIL and will be retried by the next run: case_526.
-NODE END node=audit status=FAILED scope=case_526 id=10 timestamp_utc=2026-12-13T02:31:46.448Z function=evaluation.main.audit duration_ms=0.042 detail=verdict:FAIL;case_processing_failed
+NODE END node=audit status=FAILED scope=case_526 id=10 timestamp_utc=2026-12-13T03:29:27.427Z function=evaluation.main.audit duration_ms=0.029 detail=verdict:FAIL;case_processing_failed
 Case case_526 failed on attempt 1: RuntimeError.
 Case execution summary: succeeded=2/3; failed=1; success rate=66.7%. Failed cases are written as FAIL and will be retried by the next run: case_526.
-NODE END node=audit status=FAILED scope=case_526 id=31 timestamp_utc=2026-12-13T02:31:46.539Z function=evaluation.main.audit duration_ms=0.037 detail=verdict:FAIL;case_processing_failed
+NODE END node=audit status=FAILED scope=case_526 id=31 timestamp_utc=2026-12-13T03:29:27.591Z function=evaluation.main.audit duration_ms=0.157 detail=verdict:FAIL;case_processing_failed
 ok
 test_follow_up_test_condition_requires_a_zero_settled_count (__main__.WorkflowSmokeTests.test_follow_up_test_condition_requires_a_zero_settled_count) ... ok
+test_frame_descriptions_keep_only_visible_facts (__main__.WorkflowSmokeTests.test_frame_descriptions_keep_only_visible_facts) ... ok
 test_full_run_csv_and_review_coverage (__main__.WorkflowSmokeTests.test_full_run_csv_and_review_coverage) ... ok
 test_http_429_retries_are_bounded_without_network (__main__.WorkflowSmokeTests.test_http_429_retries_are_bounded_without_network) ... ok
 test_independent_extraction_paraphrases_negation_and_conditions (__main__.WorkflowSmokeTests.test_independent_extraction_paraphrases_negation_and_conditions) ... ok
@@ -49,12 +52,13 @@ test_scored_case_economics_and_routing (__main__.WorkflowSmokeTests.test_scored_
 test_secondary_limit_change_is_evaluated_separately (__main__.WorkflowSmokeTests.test_secondary_limit_change_is_evaluated_separately) ... ok
 test_signed_test_quote_prices_both_arms_and_dates_the_result (__main__.WorkflowSmokeTests.test_signed_test_quote_prices_both_arms_and_dates_the_result) ... ok
 test_starbucks_sample_allocation_and_observation (__main__.WorkflowSmokeTests.test_starbucks_sample_allocation_and_observation) ... ok
+test_usage_report_adds_reused_results_from_an_earlier_run (__main__.WorkflowSmokeTests.test_usage_report_adds_reused_results_from_an_earlier_run) ... ok
 test_usage_report_names_provider_and_pricing_basis (__main__.WorkflowSmokeTests.test_usage_report_names_provider_and_pricing_basis) ... ok
 test_video_model_fallback_samples_representative_frames_inside_the_cut (__main__.WorkflowSmokeTests.test_video_model_fallback_samples_representative_frames_inside_the_cut) ... ok
 test_waiting_case_emits_heartbeat_before_completion (__main__.WorkflowSmokeTests.test_waiting_case_emits_heartbeat_before_completion) ... ok
 test_zero_model_concurrency_fails_fast (__main__.WorkflowSmokeTests.test_zero_model_concurrency_fails_fast) ... ok
 
 ----------------------------------------------------------------------
-Ran 45 tests in 3.131s
+Ran 49 tests in 3.723s
 
 OK (skipped=1)
