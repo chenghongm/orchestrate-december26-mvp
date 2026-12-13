@@ -19,6 +19,7 @@ CODE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CODE_DIR))
 
 from agent import Planner, meets_limit
+from checkpoint import ResponseCache
 from evidence import Evidence
 from evaluation.main import audit, extract_case, report
 from evaluation.extraction import extract
@@ -32,6 +33,12 @@ from semantic_fixtures import score as score_semantic_fixtures
 def csv_rows(path):
     with path.open(newline="", encoding="utf-8") as file:
         return list(csv.DictReader(file))
+
+
+def inspect_fresh(planner, path, start, end):
+    """One uncached inspection, so each fixture answer is screened on its own."""
+    planner.response_cache = ResponseCache()
+    return planner.inspect_model(path, start, end)
 
 
 class WorkflowSmokeTests(unittest.TestCase):
@@ -577,7 +584,7 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertTrue(all(row["approval_unresolved"] for row in scores))
 
     def test_video_model_fallback_samples_representative_frames_inside_the_cut(self):
-        def describe(prompt, pictures, skip=0):
+        def describe(prompt, pictures, skip=0, stage=None):
             sent = json.loads(re.search(r"Frame timestamps in order \(ms\): (\[[^]]*\])", prompt)[1])
             return {"price_visible": False, "frames": [{"timestamp_ms": ms, "elements": [
                 {"kind": "caption", "description": "white caption at the bottom", "text": "A visible line"}]}
@@ -588,7 +595,7 @@ class WorkflowSmokeTests(unittest.TestCase):
         model.ask.side_effect = describe
         planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "frame-sampling.jsonl"))
         with patch("agent.frame", return_value="data:image/jpeg;base64,fixture") as read_frame:
-            observation = Planner.inspect_model.__wrapped__(planner, "fixture.mp4", 7200, 11600, "Inspect the cut.")
+            observation = inspect_fresh(planner, "fixture.mp4", 7200, 11600)
         times = [args.args[1] for args in read_frame.call_args_list]
         self.assertEqual(len(times), 5)
         self.assertEqual(times, sorted(set(times)))
@@ -596,20 +603,20 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertEqual(len(model.ask.call_args.args[1]), 5)
         self.assertIn("7.200–11.600s", observation["reference"])
         # A frame that was sent but not described has not been checked, so the window is not verified.
-        model.ask.side_effect = lambda prompt, pictures: describe(prompt, pictures, skip=1)
+        model.ask.side_effect = lambda prompt, pictures, stage=None: describe(prompt, pictures, skip=1)
         with patch("agent.frame", return_value="data:image/jpeg;base64,fixture"), \
                 self.assertLogs("agent", level="WARNING") as logs:
-            self.assertIsNone(Planner.inspect_model.__wrapped__(planner, "fixture.mp4", 7200, 11600, "Inspect."))
+            self.assertIsNone(inspect_fresh(planner, "fixture.mp4", 7200, 11600))
         self.assertIn("1 of 5 sent frames undescribed", logs.output[0])
         # A timestamp that was not sent, or one sent frame described twice, is not a match either.
         for name, change, problem in (("unsent time", lambda fs: [*fs, {**fs[0], "timestamp_ms": 99000}], "was not sent"),
                                       ("twice", lambda fs: [*fs, {**fs[0], "timestamp_ms": fs[0]["timestamp_ms"] + 20}],
                                        "is described twice")):
-            model.ask.side_effect = lambda prompt, pictures, change=change: {
+            model.ask.side_effect = lambda prompt, pictures, change=change, stage=None: {
                 **describe(prompt, pictures), "frames": change(describe(prompt, pictures)["frames"])}
             with patch("agent.frame", return_value="data:image/jpeg;base64,fixture"), self.subTest(name), \
                     self.assertLogs("agent", level="WARNING") as logs:
-                self.assertIsNone(Planner.inspect_model.__wrapped__(planner, "fixture.mp4", 7200, 11600, "Inspect."))
+                self.assertIsNone(inspect_fresh(planner, "fixture.mp4", 7200, 11600))
             self.assertIn(problem, logs.output[0])
 
     def test_http_429_retries_are_bounded_without_network(self):
@@ -1113,6 +1120,131 @@ class WorkflowSmokeTests(unittest.TestCase):
         row, trace = planner.analyze(request, interpret(model, request))
         return request, row, trace
 
+    def test_semantic_extraction_is_asked_once_per_identical_request(self):
+        import threading
+        from evaluation.extraction import SemanticCache
+        cache, calls, release = SemanticCache(), [], threading.Event()
+
+        def ask():
+            calls.append(1)
+            release.wait(2)
+            return {"rules": [], "unresolved": []}
+        answers = []
+        threads = [threading.Thread(target=lambda: answers.append(cache.get({"question": "q"}, ask))) for _ in range(5)]
+        for thread in threads:
+            thread.start()
+        time.sleep(0.05)
+        release.set()
+        for thread in threads:
+            thread.join()
+        self.assertEqual((len(calls), cache.calls, cache.hits), (1, 1, 4))  # concurrent callers wait for one call
+        answers[0]["rules"].append("changed")
+        self.assertEqual(answers[1]["rules"], [])  # each caller gets its own copy
+        cache.get({"question": "other"}, ask)
+        self.assertEqual(len(calls), 2)  # a different payload is a different request
+        failing = SemanticCache()
+        self.assertIsNone(failing.get({"question": "q"}, lambda: None))
+        self.assertEqual(failing.get({"question": "q"}, lambda: {"rules": [1]}), {"rules": [1]})  # failures not shared
+        # Two cases of one request group send the same payload: the evaluator asks once.
+        model = Mock(configured=True)
+        model.ask.return_value = {"rules": [], "unresolved": []}
+        model.thread_usage.return_value = {}
+        first, second = select_requests(self.dataset / "marketing_requests.csv", ("case_100", "case_195"))
+        shared = SemanticCache()
+        extract_case(first, self.store, model, shared)
+        extract_case(second, self.store, model, shared)
+        self.assertEqual(model.ask.call_count, 1)
+
+    def test_pipelined_evaluation_audits_each_case_when_it_is_submitted(self):
+        from evaluation.main import Evaluation
+        requests = select_requests(self.dataset / "marketing_requests.csv", ("case_36", "case_43"))
+        planned = [self.plan_offline(request["case_id"])[1:] for request in requests]
+        evaluation = Evaluation(self.dataset)
+        for request in requests:
+            evaluation.prefetch(request)
+        early = evaluation.submit(requests[0], *planned[0])
+        self.assertEqual(early.result(timeout=30)[0], "PASS")  # audited before the second case is even submitted
+        evaluation.submit(requests[1], *planned[1])
+        path = self.work / "pipelined.md"
+        totals = evaluation.finish(path, requests)
+        standalone = report(self.work / "single-pass.md", requests, [p[0] for p in planned], [p[1] for p in planned],
+                            self.dataset)
+        self.assertEqual(totals, standalone)
+        self.assertEqual(path.read_text(), (self.work / "single-pass.md").read_text())
+
+    def test_region_names_match_without_a_leading_article_or_country(self):
+        from constraints import restriction_matches
+        from evaluation.main import named_by
+        for match in (restriction_matches, named_by):
+            with self.subTest(match=match.__name__):
+                self.assertTrue(match("region", "Northeast", ["US Northeast", "Midwest"]))   # case_100
+                self.assertTrue(match("region", "West Midlands", ["Greater London", "the West Midlands"]))  # case_430
+                self.assertTrue(match("region", "US Pacific", ["US Pacific"]))  # a dataset name with a qualifier
+                self.assertTrue(match("region", "Pacific", ["US Pacific"]))
+                self.assertFalse(match("region", "Midwest", ["US Northeast"]))
+                self.assertFalse(match("region", "US Eastern", ["US"]))  # a bare country names no region
+                self.assertFalse(match("audience", "Northeast", ["US Northeast"]))  # regions only
+
+    def test_test_and_credit_asks_are_answered_or_reviewed(self):
+        # case_71 asks how to test the next edit, but no placement is fundable: the test is declined with a reason.
+        request, row, trace = self.plan_offline("case_71")
+        self.assertEqual(row["allocations_json"], [])
+        declined = [c for c in row["comparisons_json"] if c["status"] == "not_proposed"]
+        self.assertEqual(len(declined), 1)
+        self.assertIn("no rollout-ready creative to serve as the test control", declined[0]["reason"])
+        extraction = extract_case(request, self.store)
+        _, note = audit(request, row, trace, self.store, extraction)
+        self.assertNotIn("none is proposed or declined", note)
+        silent = {**row, "comparisons_json": [c for c in row["comparisons_json"] if c["status"] != "not_proposed"]}
+        verdict, note = audit(request, silent, trace, self.store, extraction)
+        self.assertNotEqual(verdict, "PASS")
+        self.assertIn("none is proposed or declined with a reason", note)
+        # case_37: the deck credits one creative and no completed comparison exists by the cutoff.
+        request, row, trace = self.plan_offline("case_37")
+        self.assertIn("Credit claim: no completed A/B comparison by", row["rationale"])
+        extraction = extract_case(request, self.store)
+        verdict, _ = audit(request, row, trace, self.store, extraction)
+        self.assertEqual(verdict, "PASS")
+        bare = {**row, "rationale": row["rationale"].split(" Credit claim:")[0]}
+        verdict, note = audit(request, bare, trace, self.store, extraction)
+        self.assertEqual(verdict, "REVIEW")
+        self.assertIn("claim crediting one creative is not assessed", note)
+        # case_77's comparison changed two elements: the assessment says so, and a rationale that credits one of
+        # them is held to the comparison's design.
+        request, row, trace = self.plan_offline("case_77")
+        self.assertIn("ab-test_77 changed CTA and opening caption together and cannot isolate one of them",
+                      row["rationale"])
+        extraction = extract_case(request, self.store)
+        self.assertEqual(audit(request, row, trace, self.store, extraction)[0], "PASS")
+        overclaim = {**row, "rationale": row["rationale"] + " ab-test_77 isolates the opening caption change."}
+        verdict, note = audit(request, overclaim, trace, self.store, extraction)
+        self.assertEqual(verdict, "FAIL")
+        self.assertIn("single-element causal attribution is unsupported", note)
+
+    def test_disagreeing_creative_judgements_are_reviewed_not_failed(self):
+        from evaluation.creative_check import planner_judgement
+        request, row, trace = self.plan_offline("case_388")
+        extraction = extract_case(request, self.store)
+        key = "scope_1273|ad_216"
+        self.assertIn("ad_216", json.dumps(trace["candidate_checks"]))
+        # The evaluator's own pass, with nothing to contradict it, makes the hold unsupported.
+        extraction.creative_verdicts = {key: {"status": "passes", "quotes": [], "reason": "English body copy."}}
+        verdict, note = audit(request, row, trace, self.store, extraction)
+        self.assertEqual(verdict, "FAIL")
+        self.assertIn("Unsupported full budget hold: ad_216", note)
+        # Two independent model readings that disagree are a question for a reviewer.
+        extraction.creative_verdicts = {key: {"status": "disputed", "own_status": "passes", "planner_status": "fails",
+                                              "quotes": [], "reason": "English body copy."}}
+        verdict, note = audit(request, row, trace, self.store, extraction)
+        self.assertEqual(verdict, "REVIEW")
+        self.assertIn("independent creative judgements disagree (evaluator passes, planner fails)", note)
+        # Only a model judgement the planner published counts as a reading; a rule result does not.
+        checks = [{"scope_id": "scope_1273", "ad_id": "ad_216",
+                   "creative_approval": {"status": "fails", "method": "model judgement of recorded observations"}}]
+        self.assertEqual(planner_judgement({"candidate_checks": checks}, "scope_1273", "ad_216"), "fails")
+        checks[0]["creative_approval"]["method"] = "rule"
+        self.assertIsNone(planner_judgement({"candidate_checks": checks}, "scope_1273", "ad_216"))
+
     def test_signed_test_quote_prices_both_arms_and_dates_the_result(self):
         # ad-limit_13: $22 per arm + $6 setup; 15 per arm at 18 a day from January 28, then two review days.
         _, row, _ = self.plan_offline("case_88")
@@ -1254,6 +1386,7 @@ class WorkflowSmokeTests(unittest.TestCase):
         model.ask.return_value = {"status": "passes", "evidence": ["camera cutout is visible"], "reason": "Shown."}
         self.assertEqual(planner.judge_requirements(requirement, observations, ad)["status"], "passes")
         model.ask.return_value = {"status": "passes", "evidence": ["hand holds a blue case"], "reason": "Invented."}
+        planner.response_cache = ResponseCache()  # a new answer to the same prompt
         self.assertEqual(planner.judge_requirements(requirement, observations, ad)["status"], "unverified")
         self.assertIsNone(Planner(self.store, self.dataset, Mock(configured=False), NodeTrace(
             self.work / "judge-offline.jsonl")).judge_requirements(requirement, observations, ad))
@@ -1362,7 +1495,9 @@ class WorkflowSmokeTests(unittest.TestCase):
         import io
         from main import usage_report
         ledger = self.work / "ledger" / "usage_ledger.jsonl"
-        body = {"choices": [{"message": {"content": "{}"}}], "usage": {"prompt_tokens": 100, "completion_tokens": 10}}
+        body = {"choices": [{"message": {"content": "{}"}}], "usage": {
+            "prompt_tokens": 100, "completion_tokens": 10, "completion_tokens_details": {"reasoning_tokens": 4},
+            "prompt_tokens_details": {"cached_tokens": 64}}}
         with patch.dict(os.environ, {"OPENAI_API_KEY": "offline-test-placeholder", "ORCHESTRATE_MODEL": "mock-model",
                                      "ORCHESTRATE_INPUT_USD_PER_MILLION": "2",
                                      "ORCHESTRATE_OUTPUT_USD_PER_MILLION": "10"}):
@@ -1371,14 +1506,17 @@ class WorkflowSmokeTests(unittest.TestCase):
                 model.ledger, model.run_id = ledger, run
                 with patch("models.urlopen") as transport:
                     transport.return_value.__enter__.return_value = io.BytesIO(json.dumps(body).encode())
-                    model.ask("one call")
+                    model.ask("one call", stage="planner_vision")
             with patch("models.urlopen", side_effect=ConnectionResetError()), patch("models.time.sleep"), \
                     self.assertLogs("models", level="WARNING"):
-                model.ask("fails")
+                model.ask("fails", stage="evaluator_extraction")
             entries = [json.loads(line) for line in ledger.read_text().splitlines()]
             self.assertEqual([(e["run"], e.get("failed")) for e in entries],
                              [("interrupted-run", None), ("final-run", None), ("final-run", "transport_or_response")])
             self.assertNotIn("offline-test-placeholder", ledger.read_text())
+            # Each line carries its stage, and the reasoning and cached-input tokens the API reported.
+            self.assertEqual([e["stage"] for e in entries], ["planner_vision"] * 2 + ["evaluator_extraction"])
+            self.assertEqual((entries[1]["reasoning_tokens"], entries[1]["cached_input_tokens"]), (4, 64))
             path = self.work / "usage-ledger.md"
             usage_report(path, model, 1, None, ledger)
         text = path.read_text()
@@ -1386,6 +1524,9 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertIn("2 run(s) since", text)
         self.assertIn("including interrupted and discarded work: 2 completed calls, 1 failed calls, "
                       "200 input + 20 output tokens, $0.000600", text)
+        # Only this process's calls are broken down by stage.
+        self.assertIn("| planner_vision | 1 | 0 | 100 | 10 | 4 | 64 | $0.000300 |", text)
+        self.assertIn("| evaluator_extraction | 0 | 1 | 0 | 0 | 0 | 0 | $0.000000 |", text)
 
     CLAIMS = ("Arm B caused the improvement.", "The treatment reduced acquisition costs by 40%.")
 
@@ -1427,7 +1568,7 @@ class WorkflowSmokeTests(unittest.TestCase):
         # case_48 compares two image ads without a curated review, so the model describes the frames.
         frames = self.claim_laden_frames()
         model = Mock(configured=True)
-        model.ask.side_effect = lambda prompt, pictures=(): frames if pictures else None
+        model.ask.side_effect = lambda prompt, pictures=(), stage=None: frames if pictures else None
         planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "vision-claims.jsonl"))
         request = select_requests(self.dataset / "marketing_requests.csv", ("case_48",))[0]
         row, trace = planner.analyze(request, interpret(model, request))
@@ -1561,7 +1702,7 @@ class WorkflowSmokeTests(unittest.TestCase):
                                                                     "text": None}]} for n in range(3, 9)]
         model.ask.return_value = {"price_visible": False, "frames": cards}
         planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "gallery.jsonl"))
-        observation = Planner.inspect_model.__wrapped__(planner, path, None, None, "Which card should lead?")
+        observation = inspect_fresh(planner, path, None, None)
         prompt, pictures = model.ask.call_args.args
         self.assertEqual(len(pictures), 8)
         self.assertIn("8 images are the ad's gallery cards in order", prompt)
@@ -1587,7 +1728,7 @@ class WorkflowSmokeTests(unittest.TestCase):
                  "in image 7 is described twice")):
             model.ask.return_value = {"price_visible": False, "frames": frames}
             with self.subTest(name), self.assertLogs("agent", level="WARNING") as logs:
-                self.assertIsNone(Planner.inspect_model.__wrapped__(planner, path, None, None, "Which card?"))
+                self.assertIsNone(inspect_fresh(planner, path, None, None))
             self.assertIn(problem, logs.output[0])
         # A single still is described exactly once, as one frame with no timestamp (or 0) and no image number
         # (or 1). The prompt asks for exactly that and names no gallery.
@@ -1597,7 +1738,7 @@ class WorkflowSmokeTests(unittest.TestCase):
                              {"timestamp_ms": 0, "image": 1}):
             model.ask.return_value = {"price_visible": False, "frames": [{**still, **frame_fields}]}
             with self.subTest(still=frame_fields):
-                observation = Planner.inspect_model.__wrapped__(planner, single, None, None, "q")
+                observation = inspect_fresh(planner, single, None, None)
                 self.assertIn("BATTLE ROYALE", observation["detail"])
         prompt, pictures = model.ask.call_args.args
         self.assertEqual(len(pictures), 1)
@@ -1613,11 +1754,69 @@ class WorkflowSmokeTests(unittest.TestCase):
             model.ask.return_value = {"price_visible": False, "frames": frames}
             with self.subTest(still=name):
                 if problem is None:  # nothing survives screening, so there is no observation at all
-                    self.assertIsNone(Planner.inspect_model.__wrapped__(planner, single, None, None, "q"))
+                    self.assertIsNone(inspect_fresh(planner, single, None, None))
                     continue
                 with self.assertLogs("agent", level="WARNING") as logs:
-                    self.assertIsNone(Planner.inspect_model.__wrapped__(planner, single, None, None, "q"))
+                    self.assertIsNone(inspect_fresh(planner, single, None, None))
                 self.assertIn(problem, logs.output[0])
+
+    def test_vision_answers_are_shared_across_cases_threads_and_runs(self):
+        from concurrent.futures import ThreadPoolExecutor
+        single = self.store.ads["ad_63"]["media_path"]
+        answer = {"price_visible": False, "frames": [{"timestamp_ms": None, "image": 1, "elements": [
+            {"kind": "headline", "description": "Large white lettering", "text": "BATTLE ROYALE"}]}]}
+        calls = []
+
+        def ask(prompt, pictures, stage=None):
+            calls.append(prompt)
+            time.sleep(0.05)  # long enough for the other threads to arrive while the call is in flight
+            return deepcopy(answer)
+        model = Mock(configured=True, url="https://example.invalid/v1")
+        model.name = "vision-test"
+        model.ask.side_effect = ask
+        store = self.work / "vision-cache" / "vision.jsonl"
+        planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "vision-cache.jsonl"))
+        planner.response_cache = ResponseCache(store)
+        # The prompt does not carry the request, so eight concurrent cases on one asset make one call.
+        with ThreadPoolExecutor(8) as pool:
+            observations = list(pool.map(lambda _: planner.inspect_model(single, None, None), range(8)))
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(all("BATTLE ROYALE" in o["detail"] for o in observations))
+        self.assertEqual((planner.response_cache.calls, planner.response_cache.hits), (1, 7))
+        self.assertNotIn("Question", calls[0])
+        # A later run in the same evaluation directory reuses the saved answer; a different model does not.
+        again = Planner(self.store, self.dataset, model, NodeTrace(self.work / "vision-cache-2.jsonl"))
+        again.response_cache = ResponseCache(store)
+        self.assertIn("BATTLE ROYALE", again.inspect_model(single, None, None)["detail"])
+        self.assertEqual(len(calls), 1)
+        model.name = "another-model"
+        again.inspect_model(single, None, None)
+        self.assertEqual(len(calls), 2)
+        # An answer that fails screening is not kept, so the next inspection asks again.
+        model.name = "vision-test-rejected"
+        answer = {"price_visible": False, "frames": [{"timestamp_ms": 1500, "elements": answer["frames"][0]["elements"]}]}
+        with self.assertLogs("agent", level="WARNING"):
+            self.assertIsNone(again.inspect_model(single, None, None))
+            self.assertIsNone(again.inspect_model(single, None, None))
+        self.assertEqual(len(calls), 4)
+        # Callers waiting on a call that fails get its failure at once; they do not repeat its retries.
+        planner.response_cache = ResponseCache()
+        model.name = "vision-test-timeout"
+        calls.clear()
+
+        def fail(prompt, pictures, stage=None):
+            calls.append(prompt)
+            time.sleep(0.05)
+            return None
+        model.ask.side_effect = fail
+        with ThreadPoolExecutor(4) as pool:
+            self.assertEqual(list(pool.map(lambda _: planner.inspect_model(single, None, None), range(4))), [None] * 4)
+        self.assertEqual(len(calls), 1)
+        planner.inspect_model(single, None, None)  # a later caller tries again
+        self.assertEqual(len(calls), 2)
+        # A fresh run clears the saved answers.
+        again.response_cache.clear()
+        self.assertFalse(store.exists())
 
     def test_extraction_agreement_diagnostics_are_deterministic(self):
         from evaluation.extraction import Extraction, diagnostics

@@ -90,13 +90,28 @@ def canonical_constraint(item):
     return result
 
 
+
+# A leading article or country qualifier does not change which region is named ("the West Midlands",
+# "US Northeast"); dataset names that carry one ("US Pacific") still match literally first.
+REGION_QUALIFIERS = ("the", "us", "usa", "u_s", "united_states", "uk", "u_k", "gb", "united_kingdom", "great_britain")
+
+
+def without_qualifiers(key):
+    for qualifier in REGION_QUALIFIERS:
+        if key.startswith(qualifier + "_") and len(key) > len(qualifier) + 1:
+            return without_qualifiers(key[len(qualifier) + 1:])
+    return key
+
+
 def restriction_matches(dimension, actual, values):
-    """Whether a dataset value is named by a request value: exact after normalizing case and separators, and for
-    channels a platform name also names its placements ("LinkedIn" -> linkedin_feed)."""
+    """Whether a dataset value is named by a request value: exact after normalizing case and separators; for
+    regions also after dropping a leading article or country qualifier; for channels a platform name also names
+    its placements ("LinkedIn" -> linkedin_feed)."""
     def norm(text):
         return re.sub(r"[^0-9a-z]+", "_", str(text).casefold()).strip("_")
     actual = norm(actual)
-    return any(actual == norm(v) or (dimension == "channel" and actual.startswith(norm(v) + "_")) for v in values)
+    return any(actual == norm(v) or (dimension == "channel" and actual.startswith(norm(v) + "_")) or
+               (dimension == "region" and without_qualifiers(actual) == without_qualifiers(norm(v))) for v in values)
 
 
 def booking_economics(request, constraints, ad_id, limits):

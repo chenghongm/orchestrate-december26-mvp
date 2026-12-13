@@ -1,5 +1,6 @@
 """Audit the published decision against the request and cutoff-eligible records."""
 import csv
+import hashlib
 import json
 import logging
 import math
@@ -19,7 +20,8 @@ from constraints import booking_economics
 from creative_evidence import approval, cap_for_review, playback_windows, reviewed_windows, signed_requirements
 from evaluation.comparisons import check_comparisons
 from evaluation.creative_check import creative_verdicts, current_limits, inspection_digest
-from evaluation.extraction import BLOCK_RESTATEMENT, SENTENCES, Extraction, diagnostics, extract, merge
+from evaluation.extraction import (BLOCK_RESTATEMENT, SENTENCES, Extraction, SemanticCache, diagnostics, extract,
+                                   merge)
 from evidence import Evidence
 from planning_context import peer_extracts
 
@@ -145,7 +147,17 @@ def named_by(dimension, actual, values):
         wanted = re.sub(r"[^0-9a-z]+", "_", value.casefold()).strip("_")
         if key == wanted or (dimension == "channel" and key.startswith(wanted + "_")):
             return True
+        if dimension == "region" and unqualified(key) == unqualified(wanted):
+            return True
     return False
+
+
+def unqualified(key):
+    """A region key without a leading article or country qualifier ("the_west_midlands", "us_northeast")."""
+    for prefix in ("the", "us", "usa", "u_s", "united_states", "uk", "u_k", "gb", "united_kingdom", "great_britain"):
+        if key.startswith(prefix + "_") and len(key) > len(prefix) + 1:
+            return unqualified(key[len(prefix) + 1:])
+    return key
 
 
 def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reservation, allow_ineligible=False,
@@ -177,6 +189,9 @@ def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reserva
             state = cap_for_review(judged["status"], terms)
         if state == "fails":
             c.blockers.append("delivered creative violates signed placement requirements")
+        elif state != "passes" and judged and judged["status"] == "disputed":
+            c.unknown.append(f"independent creative judgements disagree (evaluator {judged['own_status']}, "
+                             f"planner {judged['planner_status']})")
         elif state != "passes":
             c.unknown.append("signed creative eligibility requires verification")
     if len({(r["max_spend_usd"], r["remaining_capacity"]) for r in limits}) > 1:
@@ -298,12 +313,12 @@ def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reserva
     return c
 
 
-def extract_case(request, source, model=None):
+def extract_case(request, source, model=None, cache=None):
     scopes, deliveries = source.case(request)
     ids = {d["delivery_id"] for d in deliveries}
     metrics = {metric for (delivery_id, metric) in source.secondary if delivery_id in ids}
     metrics.add(request["secondary_metric"])
-    return extract(request, source.briefs.get(request["campaign_id"], ""), scopes, metrics, model)
+    return extract(request, source.briefs.get(request["campaign_id"], ""), scopes, metrics, model, cache)
 
 
 def audit(request, row, trace, source, extraction=None, diagnostics=None):
@@ -468,9 +483,7 @@ def audit(request, row, trace, source, extraction=None, diagnostics=None):
     if trace.get("test_feasibility_unresolved"):
         review.append("Check unresolved requested test pricing, timing, or capacity.")
     question = request["question"]
-    if re.search(r"\b(?:propose|design|recommend|plan) (?:an? |the )?(?:follow.up |new )?(?:A/B )?test\b",
-                 question, re.I) and not any(c["status"] == "proposed" for c in row["comparisons_json"]):
-        review.append("Check the requested test design.")
+    check_answered_asks(question, row, review)
     if re.search(r"\b(?:draft|write|create) (?:an? |the )?(?:new )?(?:creative brief|ad copy|headline)\b",
                  question, re.I) and not row["creative_recommendations_json"]:
         review.append("Check the requested creative deliverable.")
@@ -683,6 +696,30 @@ def check_test_conditions(extraction, candidates, row, failures, review, eligibl
             (failures if not met else review).append(message)
 
 
+TEST_ASK = re.compile(r"\b(?:propose|design|recommend|plan|suggest)\s+(?:an?\s+|the\s+|one\s+|any\s+)?"
+                      r"(?:(?:controlled|follow.up|new|next|single|A/B)\s+)*test\b|\bhow would you test\b", re.I)
+CREDIT_ASK = re.compile(r"\b(?:deck|team|report|agency|dashboard|client)\s+credits?\s+(?:one|a single|the)\s+"
+                        r"(?:new\s+)?(?:creative|caption|opening|edit|version|ad)\b|\bcan we credit\b", re.I)
+CREDIT_ANSWER = re.compile(r"\bcredit\w*\b[^.]*\b(?:unverified|unsupported|not (?:supported|established|verified|"
+                           r"isolated)|cannot|no completed)\b", re.I)
+
+
+def check_answered_asks(question, row, review):
+    """Each test or credit-claim ask in the request is answered, or declined with a stated reason."""
+    comparisons = [c for c in row["comparisons_json"] if isinstance(c, dict)] \
+        if isinstance(row.get("comparisons_json"), list) else []
+    if TEST_ASK.search(question) and not any(c.get("status") == "proposed" for c in comparisons):
+        declined = [c for c in comparisons if c.get("status") == "not_proposed"
+                    and isinstance(c.get("reason"), str) and c["reason"].strip()]
+        # Declining is an answer when a request condition rules the test out, or when nothing is funded, so no
+        # rollout-ready creative exists to serve as the control.
+        if not any(c.get("condition") or not row["allocations_json"] for c in declined):
+            review.append("The request asks for a follow-up test, but none is proposed or declined with a reason.")
+    if CREDIT_ASK.search(question) and not any(c.get("status") == "analyzed" for c in comparisons) \
+            and not CREDIT_ANSWER.search(str(row.get("rationale", ""))):
+        review.append("The request's claim crediting one creative is not assessed against completed comparisons.")
+
+
 def ad_key(value):
     """An ad id compared case- and space-insensitively; None when it is missing, blank or not a string."""
     return (value.strip().lower() or None) if isinstance(value, str) else None
@@ -751,96 +788,159 @@ def failed_case(trace):
     return trace.get("status") == "failed"
 
 
-def report(path, requests, rows, traces, dataset, nodes=None, model=None, workers=4, checkpoint=None, usage=None):
-    """Write the verdict table. When usage is a dict, it receives the recorded model usage of extractions reused
-    from the checkpoint (calls, input_tokens, output_tokens, results, unrecorded)."""
-    independent = Evidence(dataset)
+class Evaluation:
+    """The independent evaluator, run as a pipeline beside the planner.
+
+    prefetch(request) starts the semantic extraction, which reads only the request, its brief and the evidence
+    and so can run before the case is planned. submit(request, row, trace) evaluates one published case as soon
+    as it is final: it judges the planner's recorded observations, checkpoints the extraction and audits the
+    row. finish(path) writes the reports in request order once every case is in. The checks are those of a
+    single pass after planning; only their timing changes.
+    """
+
+    def __init__(self, dataset, nodes=None, model=None, workers=4, checkpoint=None, usage=None):
+        self.independent = Evidence(dataset)
+        self.nodes, self.model, self.checkpoint, self.usage = nodes, model, checkpoint, usage
+        # Separate pools: an audit waits on its case's extraction and must never hold the thread it needs.
+        self.extractor = ThreadPoolExecutor(max_workers=workers if model is not None else 1)
+        self.executor = ThreadPoolExecutor(max_workers=workers if model is not None else 1)
+        self.cache = SemanticCache()
+        self.lock = Lock()
+        self.saved = {}
+        self.extractions, self.results = {}, {}
+
+    def load(self, requests):
+        # Semantic extraction is the costly model step; reuse results saved by an interrupted run.
+        self.saved = self.checkpoint.load(requests) if self.checkpoint is not None and self.model is not None else {}
+        if self.saved:
+            LOGGER.info("Reusing %d semantic extraction(s) from checkpoint %s.", len(self.saved), self.checkpoint.path)
+
+    def spent(self):
+        usage = self.model.thread_usage() if self.model is not None else None
+        return usage if isinstance(usage, dict) else {}  # a stand-in model may not count usage
+
+    @staticmethod
+    def key(request):
+        """A request's identity: its case ID and every field, so two different requests never share a slot."""
+        return hashlib.sha256(json.dumps(request, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+    def extract(self, request):
+        """The case's extraction (reused or new) and the model usage of this step; no planner output needed."""
+        if self.model is not None:
+            self.model.reset_thread_usage()
+        case_id = request["case_id"]
+        if case_id in self.saved:
+            return Extraction(**self.saved[case_id]), {}
+        result = extract_case(request, self.independent, self.model, self.cache)
+        return result, self.spent()
+
+    def prefetch(self, request):
+        with self.lock:
+            if self.key(request) not in self.extractions:
+                self.extractions[self.key(request)] = self.extractor.submit(self.extract, request)
+
+    def submit(self, request, row, trace):
+        """Evaluate one final case (replacing any earlier evaluation of it); returns its pending outcome."""
+        self.prefetch(request)
+        with self.lock:
+            future = self.results[self.key(request)] = self.executor.submit(self.evaluate, request, row, trace)
+        return future
+
+    def evaluate(self, request, row, trace):
+        case_id = request["case_id"]
+        details = {"additional_conflict_review": 0}
+        if failed_case(trace):
+            extraction = Extraction()
+            verdict = "FAIL"
+            note = (f"Case processing failed ({trace.get('error_type', 'error')}) after "
+                    f"{trace.get('attempts', 1)} attempt(s); no plan was produced, so the case cannot pass.")
+            if self.nodes is not None:
+                with self.nodes.node(audit, case_id) as node:
+                    node.update(status="FAILED", detail="verdict:FAIL;case_processing_failed")
+            return verdict, note, extraction, details
+        extraction, first = self.extractions[self.key(request)].result()
+        reused = case_id in self.saved
+        earlier = dict(extraction.model_usage) if reused and extraction.model_usage else None
+        changed = not reused
+        if self.model is not None:
+            self.model.reset_thread_usage()
+            digest = inspection_digest(trace)
+            if extraction.creative_digest != digest:
+                # The planner's observations changed (or were never judged): judge them again.
+                extraction.creative_verdicts = creative_verdicts(request, trace, self.independent, self.model)
+                extraction.creative_digest, changed = digest, True
+            second = self.spent()
+            extraction.model_usage = {key: (earlier or {}).get(key, 0) + first.get(key, 0) + second.get(key, 0)
+                                      for key in ("calls", "input_tokens", "output_tokens")}
+        if reused and self.usage is not None:
+            with self.lock:
+                self.usage["results"] = self.usage.get("results", 0) + 1
+                if earlier is None:
+                    self.usage["unrecorded"] = self.usage.get("unrecorded", 0) + 1
+                for key in ("calls", "input_tokens", "output_tokens"):
+                    self.usage[key] = self.usage.get(key, 0) + (earlier or {}).get(key, 0)
+        if changed and self.model is not None and self.checkpoint is not None and extraction.semantic_available:
+            self.checkpoint.append(request, asdict(extraction))
+        if self.nodes is None:
+            verdict, note = audit(request, row, trace, self.independent, extraction, details)
+        else:
+            with self.nodes.node(audit, case_id) as node:
+                verdict, note = audit(request, row, trace, self.independent, extraction, details)
+                node["status"] = {"PASS": "SUCCEEDED", "REVIEW": "REVIEW", "FAIL": "FAILED"}[verdict]
+                node["detail"] = f"verdict:{verdict}"
+        return verdict, note, extraction, details
+
+    def close(self):
+        for pool in (self.extractor, self.executor):
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    def finish(self, path, requests, pending=None):
+        """Write the verdict table and the extraction reports in request order; return verdict totals.
+        pending, when given, holds each request's outcome in order (requests that repeat a case ID)."""
+        try:
+            outcomes = [future.result() for future in pending] if pending is not None else \
+                [self.results[self.key(request)].result() for request in requests]
+        finally:
+            for pool in (self.executor, self.extractor):
+                pool.shutdown(wait=True)
+        LOGGER.info("Semantic extraction: %d model request(s) for %d case(s); %d case(s) shared an identical "
+                    "request.", self.cache.calls, len(requests), self.cache.hits)
+        return write_reports(path, requests, outcomes)
+
+
+def write_reports(path, requests, outcomes):
     lines = ["# Case evaluation", "", "| Case | Verdict | Reason |", "|---|---|---|"]
     totals, conflicts, extracted = {}, [], []
     unresolved_cases = semantic_cases = conflict_only_reviews = 0
     agreement_totals = {"regex_only": 0, "semantic_only": 0, "shared": 0, "conflicts": 0}
     agreement_cases, agreement_by_kind = {}, {}
     uncompared_rules = 0
-    # Semantic extraction is the costly model step; reuse results saved by an interrupted run.
-    saved = checkpoint.load(requests) if checkpoint is not None and model is not None else {}
-    usage_lock = Lock()
-    if saved:
-        LOGGER.info("Reusing %d semantic extraction(s) from checkpoint %s.", len(saved), checkpoint.path)
-
-    def extraction_for(pair):
-        request, trace = pair
-        if failed_case(trace):
-            return Extraction()
-        reused = request["case_id"] in saved
-        if model is not None:
-            model.reset_thread_usage()
-        result = Extraction(**saved[request["case_id"]]) if reused else extract_case(request, independent, model)
-        earlier = dict(result.model_usage) if reused and result.model_usage else None
-        changed = not reused
-        if model is not None:
-            digest = inspection_digest(trace)
-            if result.creative_digest != digest:
-                # The planner's observations changed (or were never judged): judge them again.
-                result.creative_verdicts = creative_verdicts(request, trace, independent, model)
-                result.creative_digest, changed = digest, True
-            spent = model.thread_usage()
-            if isinstance(spent, dict):  # a stand-in model may not count usage
-                result.model_usage = {key: (earlier or {}).get(key, 0) + spent.get(key, 0)
-                                      for key in ("calls", "input_tokens", "output_tokens")}
-        if reused and usage is not None:
-            with usage_lock:
-                usage["results"] = usage.get("results", 0) + 1
-                if earlier is None:
-                    usage["unrecorded"] = usage.get("unrecorded", 0) + 1
-                for key in ("calls", "input_tokens", "output_tokens"):
-                    usage[key] = usage.get(key, 0) + (earlier or {}).get(key, 0)
-        if changed and model is not None and checkpoint is not None and result.semantic_available:
-            checkpoint.append(request, asdict(result))
-        return result
-
-    with ThreadPoolExecutor(max_workers=workers if model is not None else 1) as executor:
-        extractions = executor.map(extraction_for, zip(requests, traces, strict=True))
-        for request, row, trace, extraction in zip(requests, rows, traces, extractions, strict=True):
-            details = {"additional_conflict_review": 0}
-            if failed_case(trace):
-                verdict = "FAIL"
-                note = (f"Case processing failed ({trace.get('error_type', 'error')}) after "
-                        f"{trace.get('attempts', 1)} attempt(s); no plan was produced, so the case cannot pass.")
-                if nodes is not None:
-                    with nodes.node(audit, request["case_id"]) as node:
-                        node.update(status="FAILED", detail="verdict:FAIL;case_processing_failed")
-            elif nodes is None:
-                verdict, note = audit(request, row, trace, independent, extraction, details)
-            else:
-                with nodes.node(audit, request["case_id"]) as node:
-                    verdict, note = audit(request, row, trace, independent, extraction, details)
-                    node["status"] = {"PASS": "SUCCEEDED", "REVIEW": "REVIEW", "FAIL": "FAILED"}[verdict]
-                    node["detail"] = f"verdict:{verdict}"
-            totals[verdict] = totals.get(verdict, 0) + 1
-            lines.append(f"| {request['case_id']} | {verdict} | {note.replace('|', '/')} |")
-            semantic_cases += extraction.semantic_available
-            unresolved_cases += bool(extraction.unresolved)
-            conflict_only_reviews += details["additional_conflict_review"]
-            conflicts.extend({"case_id": request["case_id"], "as_of": request["as_of"],
-                              "verdict": verdict, "additional_conflict_review": details["additional_conflict_review"],
-                              **conflict} for conflict in extraction.conflicts)
-            diagnosis = diagnostics(extraction)
-            agreement_cases[diagnosis["status"]] = agreement_cases.get(diagnosis["status"], 0) + 1
-            if diagnosis["status"] == "not_compared":
-                uncompared_rules += sum(diagnosis[key] for key in ("regex_only", "semantic_only", "shared"))
-            else:
-                for key in ("regex_only", "semantic_only", "shared", "conflicts"):
-                    agreement_totals[key] += diagnosis[key]
-                for kind, counts in diagnosis["by_kind"].items():
-                    for key, value in counts.items():
-                        agreement_by_kind.setdefault(kind, {"regex_only": 0, "semantic_only": 0, "shared": 0})
-                        agreement_by_kind[kind][key] += value
-            extracted.append({"case_id": request["case_id"], "as_of": request["as_of"],
-                              "extraction_diagnostics": diagnosis,
-                              "semantic_available": extraction.semantic_available, "rules": extraction.rules,
-                              "unresolved": extraction.unresolved, "covered": extraction.covered,
-                              "test_conditions": extraction.test_conditions,
-                              "creative_verdicts": extraction.creative_verdicts})
+    for request, (verdict, note, extraction, details) in zip(requests, outcomes, strict=True):
+        totals[verdict] = totals.get(verdict, 0) + 1
+        lines.append(f"| {request['case_id']} | {verdict} | {note.replace('|', '/')} |")
+        semantic_cases += extraction.semantic_available
+        unresolved_cases += bool(extraction.unresolved)
+        conflict_only_reviews += details["additional_conflict_review"]
+        conflicts.extend({"case_id": request["case_id"], "as_of": request["as_of"],
+                          "verdict": verdict, "additional_conflict_review": details["additional_conflict_review"],
+                          **conflict} for conflict in extraction.conflicts)
+        diagnosis = diagnostics(extraction)
+        agreement_cases[diagnosis["status"]] = agreement_cases.get(diagnosis["status"], 0) + 1
+        if diagnosis["status"] == "not_compared":
+            uncompared_rules += sum(diagnosis[key] for key in ("regex_only", "semantic_only", "shared"))
+        else:
+            for key in ("regex_only", "semantic_only", "shared", "conflicts"):
+                agreement_totals[key] += diagnosis[key]
+            for kind, counts in diagnosis["by_kind"].items():
+                for key, value in counts.items():
+                    agreement_by_kind.setdefault(kind, {"regex_only": 0, "semantic_only": 0, "shared": 0})
+                    agreement_by_kind[kind][key] += value
+        extracted.append({"case_id": request["case_id"], "as_of": request["as_of"],
+                          "extraction_diagnostics": diagnosis,
+                          "semantic_available": extraction.semantic_available, "rules": extraction.rules,
+                          "unresolved": extraction.unresolved, "covered": extraction.covered,
+                          "test_conditions": extraction.test_conditions,
+                          "creative_verdicts": extraction.creative_verdicts})
     compared = sum(agreement_totals.values())
     agreement = {**agreement_totals, "agreement": agreement_totals["shared"] / compared if compared else None,
                  "rules_in_uncompared_cases": uncompared_rules,
@@ -883,6 +983,19 @@ def report(path, requests, rows, traces, dataset, nodes=None, model=None, worker
              "extraction_agreement": agreement}
     path.with_name("evaluation_stats.json").write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
     return totals
+
+
+def report(path, requests, rows, traces, dataset, nodes=None, model=None, workers=4, checkpoint=None, usage=None):
+    """Evaluate published cases in one call (the standalone evaluator and tests). When usage is a dict, it
+    receives the recorded model usage of extractions reused from the checkpoint (calls, input_tokens,
+    output_tokens, results, unrecorded)."""
+    evaluation = Evaluation(dataset, nodes, model, workers, checkpoint, usage)
+    evaluation.load(requests)
+    for request in requests:
+        evaluation.prefetch(request)
+    pending = [evaluation.submit(request, row, trace) for request, row, trace in zip(requests, rows, traces,
+                                                                                     strict=True)]
+    return evaluation.finish(path, requests, pending)
 
 
 if __name__ == "__main__":

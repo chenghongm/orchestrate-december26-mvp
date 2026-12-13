@@ -22,7 +22,11 @@ run_workflow
   1. select_requests     read marketing_requests.csv; group identical requests (one interpretation per group)
   2. Evidence(dataset)   read SQLite tables in 5,000-row chunks; build indexes and the dataset version hash
   3. Model()             OpenAI-compatible API if configured, otherwise Python rules only
-  4. Checkpoint          .checkpoint/cases.jsonl: reuse cases with the same request, data, planner code and model
+  4. Checkpoint          .checkpoint/cases.jsonl: reuse cases with the same request, data, planner code and model;
+                         .checkpoint/vision.jsonl: vision answers keyed by prompt, pictures and model
+  │
+  ├─► [evaluator pools] Evaluation.prefetch: each request's extraction starts at once (identical
+  │       payloads share one call); each case is audited as soon as its published row is final
   │
   ├─► [pool] interpret_group (once per group)
   │       rules: constraint regexes + test / creative intent
@@ -44,24 +48,29 @@ run_workflow
                                  copy-only recommendation when the visual is unverified
         g. test → design_test    proposed A/B: varied element, fixed factors, decision rule;
                                  signed quote → cost, capacity, result date, largest feasible slot;
-                                 otherwise prices in the question + historical reporting lag
-        h. assemble_case_output  allocations, metrics, creative, comparisons, evidence refs, rationale, trace
+                                 otherwise prices in the question + historical reporting lag;
+                                 test asked but nothing fundable → not_proposed with the reason
+        h. assemble_case_output  allocations, metrics, creative, comparisons, evidence refs, rationale
+                                 (plus a credit-claim assessment when the request credits one creative), trace
           │
           ▼
   retry failed cases (--case-retries); a case that still fails → placeholder row, full budget retained
   │
   ▼
   5. write_case_outputs  output.csv + scored_traces.jsonl (always written, including failed cases)
-  6. report()            independent evaluator (evaluation/main.py)
+  6. Evaluation.finish   independent evaluator (evaluation/main.py), already running beside the planner;
+                         collects the verdicts in request order (report() is the standalone equivalent)
        extract_case      regex rules + optional model extraction → merge → conflicts / unresolved / covered
        creative verdicts evaluator's own grounded model judgement of recorded, window-matched observations
                          (both checkpointed in .checkpoint/extractions.jsonl)
        audit             rebuild candidates; budget, caps, metrics, dominance, citations, comparisons,
-                         test conditions, signed blocks, signed test quote → PASS / REVIEW / FAIL
+                         test conditions, signed blocks, signed test quote, answered asks
+                         → PASS / REVIEW / FAIL
                          (failed case → FAIL)
        → evaluation.md, extracted_constraints.jsonl, extraction_conflicts.jsonl, evaluation_stats.json,
          extraction_agreement.md
-  7. usage_report        usage_report.md: provider, model, pricing basis, tokens, estimated cost; call ledger
+  7. usage_report        usage_report.md: provider, model, pricing basis, tokens, estimated cost; call ledger;
+                         this process's calls by stage
   │
   ▼
 stdout JSON summary + node timing leaderboard; runs/latest-run.json; exit 0, or 3 if any case failed
@@ -77,7 +86,11 @@ run_workflow
   1. select_requests     读 marketing_requests.csv；相同请求归为一组（每组只解析一次意图）
   2. Evidence(dataset)   按每段 5,000 行分段读 SQLite 表；逐段建立索引和数据集版本哈希
   3. Model()             配置了 OpenAI 兼容接口就调用模型，否则只用 Python 规则
-  4. Checkpoint          .checkpoint/cases.jsonl：请求、数据、规划代码和模型都没变的 case 直接复用
+  4. Checkpoint          .checkpoint/cases.jsonl：请求、数据、规划代码和模型都没变的 case 直接复用；
+                         .checkpoint/vision.jsonl：视觉回答，按提示词、图片和模型做键
+  │
+  ├─► [评估器线程池] Evaluation.prefetch：每个请求的抽取立即开始（相同内容只调用一次）；
+  │       每个 case 的输出行一确定就立刻评估
   │
   ├─► [线程池] interpret_group（每组一次）
   │       规则：约束正则 + 测试 / 创意意图识别
@@ -99,24 +112,28 @@ run_workflow
                                  画面无法核实时只建议改文案和 CTA
         g. test → design_test    提议的 A/B：改变的元素、固定的因素、决策规则；
                                  有签约报价 → 成本、人数容量、结果日期、最大可行档位；
-                                 否则用题目里的价格 + 历史报告延迟
-        h. assemble_case_output  分配、指标、创意、对比、证据引用、理由和 trace
+                                 否则用题目里的价格 + 历史报告延迟；
+                                 要求了测试但没有可投放的候选 → not_proposed 并写明原因
+        h. assemble_case_output  分配、指标、创意、对比、证据引用、理由
+                                 （请求把效果归功于某一个创意时，附上对该说法的评估）和 trace
           │
           ▼
   重试失败的 case（--case-retries）；仍失败 → 写占位行，不分配，保留全部预算
   │
   ▼
   5. write_case_outputs  output.csv + scored_traces.jsonl（总会写出，包括失败的 case）
-  6. report()            独立评估器（evaluation/main.py）
+  6. Evaluation.finish   独立评估器（evaluation/main.py），与规划器并行运行；
+                         按请求顺序收集结论（report() 是等价的单独运行入口）
        extract_case      正则规则 + 可选模型抽取 → 合并 → 冲突 / 未解决项 / 已覆盖项
        creative verdicts 评估器自己的模型判断，只用与播放窗口一致的记录，引文必须能在记录中找到
                          （两者都存入 .checkpoint/extractions.jsonl）
        audit             独立重建候选；检查预算、上限、指标、被支配、引用、实验对比、
-                         测试条件、签约整块、签约测试报价 → PASS / REVIEW / FAIL
+                         测试条件、签约整块、签约测试报价、提问是否都有回答 → PASS / REVIEW / FAIL
                          （失败的 case → FAIL）
        → evaluation.md, extracted_constraints.jsonl, extraction_conflicts.jsonl, evaluation_stats.json,
          extraction_agreement.md
-  7. usage_report        usage_report.md：服务商、模型、计价依据、token 用量、估算成本；逐次调用台账
+  7. usage_report        usage_report.md：服务商、模型、计价依据、token 用量、估算成本；逐次调用台账；
+                         本进程按阶段的调用统计
   │
   ▼
 stdout 输出 JSON 摘要 + 节点耗时排行；更新 runs/latest-run.json；退出码 0，有失败 case 时为 3
@@ -129,7 +146,8 @@ stdout 输出 JSON 摘要 + 节点耗时排行；更新 runs/latest-run.json；�
 | Rerun after an interruption or failure | Cases with the same request, dataset version (tables, campaign briefs and media bytes), planner code and model settings are reused from `.checkpoint/`; saved extractions likewise |
 | A case finished but one of its model calls failed | Written to the CSV, not checkpointed, planned again next run |
 | A case still fails after `--case-retries` | Placeholder row (no allocation, full budget retained), FAIL verdict, exit status 3 |
-| `--fresh` | Discard the checkpoint and plan every case again |
+| `--fresh` | Discard the checkpoint (plans, extractions and saved vision answers) and plan every case again |
+| The same asset and window inspected by several cases | One vision call: the prompt does not depend on the request, and concurrent cases wait for the call in flight. Only answers that pass frame screening are saved; a failed call's answer goes to the cases already waiting on it, and the next case tries again |
 | Subset run | Uses a new directory each time; pass the same `--evaluation-dir` to resume it |
 
 Keep `.checkpoint/` out of `code.zip`. Evidence indexes stay in memory once built. The code part of the key is `PLANNER_FILES` / `EXTRACTION_FILES` in checkpoint.py; a test fails if either misses a module its entry points import.
@@ -140,6 +158,7 @@ usage_report.md has two scopes:
 |---|---|---|
 | Totals (Completed model calls … Estimated cost) | Results in this output: this process's calls, plus the usage recorded with each reused plan, shared interpretation (counted once) and extraction | Model calls in this process + `model_usage` saved with each checkpointed result |
 | All recorded calls in this evaluation directory | Every completed and failed call of every run, including work before an interruption and results later discarded | `.checkpoint/usage_ledger.jsonl`, one line per call; `--fresh` does not clear it |
+| This process's calls by stage | Calls, failures and tokens per stage (`planner_interpretation`, `planner_vision`, `planner_creative_judge`, `planner_creative_edit`, `planner_creative_brief`, `evaluator_extraction`, `evaluator_creative_judge`), with reasoning and cached-input tokens when the API reports them | The `stage` field of this run's ledger lines |
 
 ## Model configuration
 
@@ -187,7 +206,9 @@ Rules that are easy to get wrong:
 - "Recommend a follow-up test for ad_X only if the current cohort has a settled count of zero": the test is proposed for ad_X, and only when ad_X's cohort in the eligible scopes has a settled zero at the cutoff. A pending report is not zero, another region's cohort does not count, and a funded ad does not stand in. Otherwise the comparison is `not_proposed` with the reason and the cited report. "Only if" is a necessary condition, not an obligation: the evaluator fails a proposal made without the condition and a substitute ad's test while the condition is unmet, sends a substitute to REVIEW when it holds, and accepts declining the test even when the count is zero.
 - A model judgement of creative counts only if every quote it relies on appears in the recorded observations or copy.
 - Frame observations are structured: the model returns typed elements per frame (`kind` from a fixed list, a short `description`, verbatim on-screen `text`), and the published description is built from those fields only. Descriptions with quotation marks, effects, causes, results or judgements, and any field that refers to the experiment itself (arms, treatment or control), are dropped; nothing is kept if no element survives. `price_visible` is true, false (no price in any frame) or unknown.
-- The vision prompt gets only the creative elements the request names, not the request's decision wording.
+- The vision prompt is the same for every request: it asks for at most 8 elements per frame, most prominent first, from a fixed list of creative elements, and carries no request wording, so one observation serves every case that inspects the same asset and window. Request-specific judgements are made later on the recorded observation.
+- A requested follow-up test ("propose", "suggest a controlled next test", "how would you test …") is answered with a proposal or declined as `not_proposed` with a reason. With nothing fundable there is no rollout-ready control, so the test is declined. The evaluator sends an unanswered test ask to REVIEW, and also a decline while a placement is funded that no request condition explains.
+- A request that credits one creative ("the latest deck credits one creative …") gets a "Credit claim:" sentence in the rationale. It says whether a completed comparison isolates one change; with none by the cutoff, the credit is unverified. The evaluator sends an unassessed claim to REVIEW and holds any comparison the sentence names to the same attribution rules as a finding.
 
 Standalone evaluator:
 

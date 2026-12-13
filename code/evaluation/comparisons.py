@@ -205,8 +205,13 @@ def check_comparisons(request, row, source, scopes, deliveries, rules, measure, 
         if not isinstance(finding, str) or not finding.strip():
             failures.append(f"Required arm findings are missing for {comparison_id}.")
             continue
-        check_attribution(finding, experiment_design(source, arms, records, request["as_of"]),
-                          comparison_id, failures, review)
+        design = experiment_design(source, arms, records, request["as_of"])
+        check_attribution(finding, design, comparison_id, failures, review)
+        # A rationale sentence that names this comparison (e.g. a credit-claim assessment) is held to the same
+        # attribution rules as the finding itself.
+        for sentence in re.split(r"(?<=[.!?])\s+|;", str(row.get("rationale", ""))):
+            if re.search(r"\b" + re.escape(comparison_id) + r"\b", sentence):
+                check_attribution(sentence, design, comparison_id, failures, review)
         for arm_id, arm in arm_metrics.items():
             # Match each arm's consolidated finding before any component or next arm.
             arm_markers = "|".join(map(re.escape, arms))

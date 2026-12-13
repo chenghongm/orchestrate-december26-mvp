@@ -1,6 +1,9 @@
 """Independent, quote-backed constraint extraction for the evaluator."""
+import copy
+import hashlib
 import json
 import re
+import threading
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
@@ -467,10 +470,50 @@ def diagnostics(extraction):
             "status": status, "by_kind": by_kind}
 
 
-def semantic_extract(model, request, brief, metrics):
+class SemanticCache:
+    """One semantic extraction per distinct payload, shared by every case that sends it.
+
+    The model call depends on the payload alone (question, brief, structured threshold, metric keys), so cases
+    that share a payload share its answer. Concurrent requests for one payload wait for the first instead of
+    asking again. Each caller receives its own copy; the per-case grounding that follows is unchanged.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.entries = {}
+        self.calls = self.hits = 0
+
+    def get(self, payload, ask):
+        key = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        with self.lock:
+            entry = self.entries.get(key)
+            owner = entry is None
+            if owner:
+                entry = self.entries[key] = {"done": threading.Event(), "value": None}
+                self.calls += 1
+            else:
+                self.hits += 1
+        if owner:
+            try:
+                entry["value"] = ask()
+            finally:
+                entry["done"].set()
+                if entry["value"] is None:  # a failed call is not shared; the next case asks again
+                    with self.lock:
+                        self.entries.pop(key, None)
+        else:
+            entry["done"].wait()
+            if entry["value"] is None:  # the shared call failed: ask for this case on its own
+                return ask()
+        return copy.deepcopy(entry["value"])
+
+
+def semantic_extract(model, request, brief, metrics, cache=None):
     payload = {"question": request["question"], "brief": brief, "structured_secondary_metric": request["secondary_metric"],
                "secondary_operator": request["secondary_operator"], "secondary_limit_pct": request["secondary_limit_pct"],
                "available_secondary_metric_keys": sorted(metrics)}
+    if cache is not None:
+        return cache.get(payload, lambda: semantic_extract(model, request, brief, metrics))
     return model.ask(
         "Independently extract explicit material rollout constraints from this original question and brief. "
         "Return JSON with rules and unresolved arrays. Each rule has source ('question' or 'brief'), "
@@ -489,7 +532,8 @@ def semantic_extract(model, request, brief, metrics):
         "Do not turn a condition or exception you cannot express into an unconditional rule. Put complex, "
         "unresolved material requirements in unresolved as {source, source_text, reason}. "
         "Skip restatements of the structured secondary threshold, background, and test-only instructions. "
-        "Do not assess any proposed decision.\n" + json.dumps(payload, ensure_ascii=False))
+        "Do not assess any proposed decision.\n" + json.dumps(payload, ensure_ascii=False),
+        stage="evaluator_extraction")
 
 
 def material(sentence):
@@ -528,14 +572,14 @@ def ground_scope(rule, scopes):
     return True
 
 
-def extract(request, brief, scopes, metrics, model=None):
+def extract(request, brief, scopes, metrics, model=None, cache=None):
     sources = {"question": (request["question"], request["case_id"]), "brief": (brief, request["campaign_id"])}
     local = [rule for label, (text, source_id) in sources.items()
              for rule in regex_rules(text, source_id, scopes, metrics, campaign=label == "brief")]
     result = Extraction()
     semantic_rules = []
     if model is not None:
-        response = semantic_extract(model, request, brief, metrics)
+        response = semantic_extract(model, request, brief, metrics, cache)
         if isinstance(response, dict) and isinstance(response.get("rules"), list) and isinstance(response.get("unresolved"), list):
             result.semantic_available = True
             for key in ("rules", "unresolved"):

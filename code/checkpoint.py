@@ -10,7 +10,7 @@ LOGGER = logging.getLogger(__name__)
 CODE_DIR = Path(__file__).resolve().parent
 # Files whose content determines a case plan or a saved extraction. A change to any of them invalidates the
 # saved results; tests check that each list covers every project module its entry points import.
-PLANNER_FILES = ("agent.py", "constraints.py", "creative_evidence.py", "evidence.py", "experiment_design.py",
+PLANNER_FILES = ("agent.py", "checkpoint.py", "constraints.py", "creative_evidence.py", "evidence.py", "experiment_design.py",
                  "language.py", "models.py", "planning_context.py", "observations.json")
 EXTRACTION_FILES = ("evaluation/extraction.py", "evaluation/creative_check.py", "constraints.py",
                     "creative_evidence.py", "evidence.py", "models.py", "observations.json")
@@ -84,3 +84,77 @@ class Checkpoint:
     def clear(self):
         with self.lock:
             self.path.unlink(missing_ok=True)
+
+
+class ResponseCache:
+    """Model answers keyed by the exact request sent (prompt, pictures and model), shared by every case.
+
+    Concurrent askers of one key wait for a single call (single-flight). Only answers that `accept` approves
+    are kept, in memory and, with a path, in an append-only JSONL file that later runs in the same evaluation
+    directory reuse. A failed or rejected answer goes only to the callers already waiting for it; the next
+    caller asks again.
+    """
+
+    def __init__(self, path=None):
+        self.path = Path(path) if path else None
+        self.lock = Lock()
+        self.entries, self.pending = {}, {}
+        self.calls = self.hits = 0
+        if self.path and self.path.is_file():
+            with self.path.open(encoding="utf-8") as file:
+                for line in file:
+                    try:
+                        record = json.loads(line)
+                        self.entries[record["key"]] = record["answer"]
+                    except (ValueError, KeyError, TypeError):
+                        continue
+
+    @staticmethod
+    def key(payload):
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+    def get(self, key, ask, accept=lambda answer: True):
+        """The saved answer for key, or the answer of the one call made for it. Callers that arrive while that
+        call is in flight get its answer, even a failed or rejected one: its retries are already spent, and
+        repeating them one waiter after another only adds latency. Only accepted answers are saved."""
+        import copy
+        from threading import Event
+        with self.lock:
+            if key in self.entries:
+                self.hits += 1
+                return copy.deepcopy(self.entries[key])
+            flight = self.pending.get(key)
+            if flight is None:
+                flight = self.pending[key] = {"done": Event(), "answer": None}
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            flight["done"].wait()
+            with self.lock:
+                self.hits += 1
+            return copy.deepcopy(flight["answer"])
+        answer = None
+        try:
+            with self.lock:
+                self.calls += 1
+            answer = ask()
+            if isinstance(answer, dict) and accept(answer):
+                with self.lock:
+                    self.entries[key] = copy.deepcopy(answer)
+                    if self.path:
+                        self.path.parent.mkdir(parents=True, exist_ok=True)
+                        with self.path.open("a", encoding="utf-8") as file:
+                            file.write(json.dumps({"key": key, "answer": answer}, ensure_ascii=False) + "\n")
+            return answer
+        finally:
+            with self.lock:
+                flight["answer"] = copy.deepcopy(answer)
+                self.pending.pop(key)
+            flight["done"].set()
+
+    def clear(self):
+        with self.lock:
+            self.entries.clear()
+            if self.path:
+                self.path.unlink(missing_ok=True)

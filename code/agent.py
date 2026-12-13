@@ -1,5 +1,6 @@
 """Case planner. Numerical decisions never depend on generated prose."""
 import base64
+import hashlib
 import json
 import logging
 import math
@@ -10,6 +11,7 @@ from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 
+from checkpoint import ResponseCache
 from constraints import COMPARISONS, booking_economics, net_value, restriction_matches
 from creative_evidence import (NOTES, SIGN_OFF, approval, playback_windows, representative_times, reviewed_windows,
                                cap_for_review, signed_clauses, window_label)
@@ -37,6 +39,10 @@ SIGNED_BLOCK = re.compile(r"\bindivisible\b|\bfull block price\b|\bno partial (?
 NEW_BRIEF = re.compile(r"\b(?:(?:a|one) (?:creative )?brief for|(?:write|draft|give|need)s? (?:a |the )?creative brief|"
                        r"new (?:still|image|video|creative|ad|concept)\b(?! cut)|(?:create|make|design) (?:a |one )?new)",
                        re.I)
+# A request that reports an attribution claim ("the latest deck credits one creative for ...") gets an explicit
+# assessment of the claim against the completed comparisons, not only an allocation.
+CREDIT_CLAIM = re.compile(r"\b(?:deck|team|report|agency|dashboard|client)\s+credits?\s+(?:one|a single|the)\s+"
+                          r"(?:new\s+)?(?:creative|caption|opening|edit|version|ad)\b|\bcan we credit\b", re.I)
 ONE_BLOCK = re.compile(r"\bat most one (?:complete |whole )?(?:block|booking|reservation)\b", re.I)
 
 
@@ -87,7 +93,9 @@ def location_excluded(region, question):
 # element, where it is checked against what an element may contain.
 ELEMENT_KINDS = ("person", "hand", "product", "packaging", "logo", "headline", "caption", "text", "cta_button",
                  "price", "background", "layout", "graphic", "other")
-MAX_DESCRIPTION_WORDS = 15
+MAX_DESCRIPTION_WORDS = 12
+# A compact answer: a five-frame video answered without a cap ran to ~45 elements and timed out.
+MAX_ELEMENTS_PER_FRAME = 8
 # References to the experiment itself (arms, treatment or control cells) are never something a frame shows.
 EXPERIMENT_REFERENCE = re.compile(
     r"\b(?:arm|variant|cell)\s+[a-z0-9]\b|\b(?:treatment|control)\s+(?:arm|group|cell|version)\b|\bA/B\b|"
@@ -115,6 +123,21 @@ def screen_element(element):
     if not description and not text:
         return None
     return {"kind": element["kind"], "description": description, "text": text}
+
+
+def credit_assessment(isolation, as_of):
+    """State whether the completed comparisons can support a claim that credits one creative."""
+    if not isolation:
+        return (f"Credit claim: no completed A/B comparison by {as_of} isolates a single creative, so crediting one "
+                "creative is unverified; the allocation follows the delivery-level results, not the claim.")
+    parts = [f"{comparison_id} isolates the {changes[0]} change" if isolated else
+             f"{comparison_id} changed {' and '.join(changes)} together and cannot isolate one of them"
+             if len(changes) > 1 else
+             f"{comparison_id} cannot verify a randomized single {changes[0] if changes else 'creative'} change"
+             for comparison_id, (isolated, changes) in sorted(isolation.items())]
+    supported = any(isolated for isolated, _ in isolation.values())
+    return ("Credit claim: " + "; ".join(parts) + (". Credit is supported only within that randomized comparison."
+            if supported else ". Crediting one creative is unverified."))
 
 
 def frame_key(at, image, times, images):
@@ -198,12 +221,10 @@ def combine_price_visible(values):
     return False if values and all(value is False for value in values) else None
 
 
-def focus_terms(question):
-    """Creative elements the request names, without its decision wording."""
-    terms = re.findall(r"\b(?:opening|first (?:frame|seconds?|line)|headline|caption|CTA|call to action|button|"
-                       r"logo|price|offer|product|packaging|hand|person|people|text|overlay|subtitle|"
-                       r"cue|scene|colou?r|background|card|poster|artwork|image|video|frame)s?\b", question, re.I)
-    return ", ".join(dict.fromkeys(t.lower() for t in terms)) or "all visible elements"
+# Every inspection asks for the same elements, whatever the request: the observation is reused across cases,
+# and judgements against a request's terms happen later, on the recorded observation.
+VISION_FOCUS = ("opening frame, headline, caption, on-screen text and overlays, CTA or button, logo, product and "
+                "packaging, price and offer, hands and people, scene and background colour")
 
 
 class Planner:
@@ -212,6 +233,15 @@ class Planner:
         self.dataset = dataset
         self.model = model
         self.nodes = nodes
+        # Shared vision and creative answers; run_workflow replaces it with one persisted in the evaluation directory.
+        self.response_cache = ResponseCache()
+
+    def ask_once(self, prompt, stage):
+        """A text call whose answer is shared by every case that sends the identical prompt (identical requests
+        produce identical creative prompts), through the same cache as the vision answers."""
+        key = ResponseCache.key({"model": str(self.model.name), "url": str(self.model.url), "prompt": prompt,
+                                 "stage": stage})
+        return self.response_cache.get(key, lambda: self.model.ask(prompt, stage=stage))
 
     def analyze(self, request, intent, retrieved=None):
         scopes, deliveries = retrieved if retrieved is not None else self.store.case(request)
@@ -502,6 +532,8 @@ class Planner:
                             elif observation["status"] == "unverified":
                                 findings.append(f"{d['delivery_id']}: {observation['detail']}")
                 cite(comparison_id, "Completed arm assignment and recorded comparison design.")
+                isolation[comparison_id] = (len(design.differences) == 1 and bool(design.verified and design.randomized),
+                                            list(design.differences))
                 comparisons.append({"status": "analyzed", "comparison_id": comparison_id,
                                     "arms": sorted(by_arm),
                                     "varied": list(dict.fromkeys([*design.differences,
@@ -512,6 +544,7 @@ class Planner:
                                     "arm_deliveries": {key: [d["delivery_id"] for d in ds] for key, ds in by_arm.items()}})
             return comparison_ids
 
+        isolation = {}
         with self.nodes.node(analyze_comparisons, request["case_id"]) as node:
             comparison_ids = analyze_comparisons()
             if not comparisons:
@@ -675,6 +708,19 @@ class Planner:
                 comparisons.append(comparison)
                 if test_pending:
                     node.update(status="REVIEW", detail="test_feasibility_unresolved")
+            elif intent["test"]:
+                # A test needs a rollout-ready creative as its control. Nothing is fundable, so the ask is answered
+                # with the reason rather than left blank.
+                blocked = "; ".join(f"{c['ad_id']} in {c['scope_id']}: {', '.join(c['reasons'])}"
+                                    for c in candidates if c["reasons"])
+                comparisons.append({"status": "not_proposed", "comparison_id": None,
+                                    "base_ad_variant_id": target["ad_variant_id"] if target else None,
+                                    "reason": (f"No placement can be funded at the {request['as_of']} cutoff"
+                                               + (f" ({blocked})" if blocked else "") + ", so there is no "
+                                               "rollout-ready creative to serve as the test control. Propose the test "
+                                               "once a placement clears its limits."),
+                                    "source_ids": [request["case_id"]]})
+                node.update(status="SKIPPED", detail="test_requested_without_funded_candidate")
             else:
                 node.update(status="SKIPPED", detail="no_test_request_or_funded_candidate")
 
@@ -710,6 +756,8 @@ class Planner:
                                 any(reason.startswith("CREATIVE_") for reason in c["reasons"])]:
                     comparison["finding"] += (" Creative restrictions prevent or defer rollout of "
                                               + ", ".join(sorted(set(deferred))) + ".")
+            if CREDIT_CLAIM.search(question):
+                rationale += " " + credit_assessment(isolation, request["as_of"])
             if peer_checks:
                 rationale += " " + " ".join(
                     f"{peer['delivery_id']} is {'compatible' if peer['can_benchmark_performance'] else 'unsuitable'} "
@@ -756,14 +804,15 @@ class Planner:
         facts = [o["detail"] for o in observations if o.get("detail")]
         facts += [text for o in observations for text in o.get("visible_text", ())]
         facts += [f"Catalog copy: {ad['ad_copy']}", f"CTA: {ad['cta']}"]
-        answer = self.model.ask(
+        answer = self.ask_once(
             "Decide whether the delivered creative meets each signed placement requirement, using only the "
             "recorded observations and copy. The signed record itself establishes the sign-off, handoff and "
             "approved package; judge only what the creative shows, says or leaves out. Return JSON with status (passes, fails or unverified) for all the "
             "requirements together, evidence (exact quotes copied from the observations or copy) and reason; you may "
             "add a requirements list with the same fields per requirement. Use unverified when the observations "
             "do not show enough to decide.\nRequirements: " + json.dumps(requirements, ensure_ascii=False)
-            + "\nObservations and copy: " + json.dumps(facts, ensure_ascii=False))
+            + "\nObservations and copy: " + json.dumps(facts, ensure_ascii=False),
+            stage="planner_creative_judge")
         if not isinstance(answer, dict):
             return None
         normalized = " ".join(" ".join(facts).split()).casefold()
@@ -846,7 +895,7 @@ class Planner:
         if not self.model.configured:
             return None
         return self.inspect_model(path, segment and segment["segment_start_ms"],
-                                  segment and segment["segment_end_ms"], request["question"])
+                                  segment and segment["segment_end_ms"])
 
     def inspect_delivery(self, delivery, request):
         ad = self.store.ads[delivery["ad_id"]]
@@ -861,8 +910,8 @@ class Planner:
         if path.lower().endswith(".mp4") and not windows:
             detail = "Visual details unverified: no cutoff-eligible delivered playback window."
         else:
-            inspected = [self.inspect_model(path, w["start_ms"], w["end_ms"], request["question"])
-                         for w in windows] if windows else [self.inspect_model(path, None, None, request["question"])]
+            inspected = [self.inspect_model(path, w["start_ms"], w["end_ms"])
+                         for w in windows] if windows else [self.inspect_model(path, None, None)]
             if all(inspected):
                 return {"status": "verified", "windows": windows, "source_id": path,
                         "detail": " ".join(item["detail"] for item in inspected),
@@ -874,11 +923,9 @@ class Planner:
         return {"status": "unverified", "detail": detail, "windows": windows, "source_id": path}
 
     @lru_cache(maxsize=512)
-    def inspect_model(self, path, start, end, question):
-        if not self.model.configured:
-            return None
+    def pictures(self, path, start, end):
+        """The pictures one inspection sends: sampled frames of a video window, or every gallery image."""
         source = self.dataset / path
-        times = []
         try:
             if source.suffix.lower() == ".mp4":
                 if end is None:
@@ -891,15 +938,28 @@ class Planner:
                 # A gallery or carousel ad stores one image path per line; every image is shown to the model.
                 files = [self.dataset / line.strip() for line in path.splitlines() if line.strip()]
                 pictures = ["data:image/jpeg;base64," + base64.b64encode(item.read_bytes()).decode() for item in files]
+                times = []
                 reference = "image" if len(files) == 1 else f"images 1–{len(files)}"
         except (OSError, subprocess.SubprocessError):
             return None
+        return tuple(pictures), tuple(times), reference
+
+    def inspect_model(self, path, start, end):
+        """A structured observation of the asset in a window. The prompt does not depend on the request, so
+        cases that inspect the same asset and window share one model call (see ResponseCache)."""
+        if not self.model.configured:
+            return None
+        sampled = self.pictures(path, start, end)
+        if sampled is None:
+            return None
+        pictures, times, reference = sampled
+        times = list(times)
         images = len(pictures) if not times else 0
         order = (f"Frame timestamps in order (ms): {times}." if times else
                  f"The {images} images are the ad's gallery cards in order; give each frame its image number "
                  "(1-based) and a null timestamp_ms." if images > 1 else
                  "There is one still image: return exactly one frame, with image 1 and a null timestamp_ms.")
-        result = self.model.ask(
+        prompt = (
             "List what is visible in each supplied frame as structured elements. Return JSON: frames, a list of "
             "{timestamp_ms, image, elements}; each element is {kind, description, text}. kind is one of "
             + ", ".join(ELEMENT_KINDS) + ". description is a short depiction of what is seen (at most "
@@ -907,7 +967,14 @@ class Planner:
             "the exact on-screen text of that element, or null. Also return price_visible: true if an actual price "
             "is readable, false if the frames show none, null if you cannot tell. Do not infer audio, unsampled "
             f"frames, eligibility, approvals, records, performance or recommendations. {order} "
-            f"Elements the reviewer cares about: {focus_terms(question)}", pictures)
+            f"List at most {MAX_ELEMENTS_PER_FRAME} elements per frame, the most prominent first, looking for: "
+            f"{VISION_FOCUS}. Do not repeat an unchanged element's description in later frames; give it again "
+            "with its text only.")
+        key = ResponseCache.key({"model": str(self.model.name), "url": str(self.model.url), "prompt": prompt,
+                                 "pictures": [hashlib.sha256(p.encode()).hexdigest() for p in pictures]})
+        result = self.response_cache.get(
+            key, lambda: self.model.ask(prompt, list(pictures), stage="planner_vision"),
+            accept=lambda answer: screen_observation(answer, reference, path, times, images) is not None)
         return screen_observation(result, reference, path, times, images)
 
     def creative(self, allocation, observation, question, funded=True, reasons=(), peers=(), metrics=None,
@@ -933,9 +1000,10 @@ class Planner:
                            "only a copy or CTA change and make no claim about the visuals.")
         else:
             return []
-        suggestion = self.model.ask(
+        suggestion = self.ask_once(
             "Propose one creative recommendation grounded in this observation. Return proposed_change "
-            "as a string. Do not claim a performance effect.\n" + status + detail + "\nQuestion: " + question)
+            "as a string. Do not claim a performance effect.\n" + status + detail + "\nQuestion: " + question,
+            stage="planner_creative_edit")
         change = suggestion.get("proposed_change") if suggestion else None
         fallback = ("Keep the observed element in the supported rollout." if funded else
                     "Hold this creative until the listed blocks are resolved; keep the cited element for the next test.")
@@ -966,14 +1034,14 @@ class Planner:
         image = re.search(r"\b(?:still|image|photo|static)\b", question, re.I)
         video = re.search(r"\b(?:video|cut|opening|reel)\b", question, re.I)
         fmt_hint = "still image" if image else "video" if video else None
-        answer = self.model.ask(
+        answer = self.ask_once(
             "Write a production brief for one new creative the client could make. Use only the evidence. "
             "Return JSON with format (still image, video or text), scene (what the viewer sees or hears), "
             "headline, copy, cta, borrowed_detail (the cited client or peer detail the idea builds on, quoted), "
             "and source_ids (keys of the evidence you used). Keep every signed placement condition. "
             "Do not claim a performance effect.\n"
             f"Requested format: {fmt_hint or 'not stated'}\nQuestion: {question}\nEvidence: "
-            + json.dumps(evidence, ensure_ascii=False))
+            + json.dumps(evidence, ensure_ascii=False), stage="planner_creative_brief")
         fields = ("format", "scene", "headline", "copy", "cta", "borrowed_detail")
         if answer and all(isinstance(answer.get(k), str) and answer[k].strip() for k in ("scene", "headline", "cta")):
             brief = {k: answer[k].strip() if isinstance(answer.get(k), str) and answer[k].strip() else None

@@ -69,7 +69,8 @@ class Model:
         if self.ledger is None:
             return
         line = json.dumps({"run": self.run_id, "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                           "model": self.name, **entry}) + "\n"
+                           "model": self.name, "stage": getattr(self.thread_state, "stage", None) or "unlabelled",
+                           **entry}) + "\n"
         with self.lock:
             self.ledger.parent.mkdir(parents=True, exist_ok=True)
             with self.ledger.open("a", encoding="utf-8") as file:
@@ -96,9 +97,17 @@ class Model:
     def configured(self):
         return not self.missing_settings
 
-    def ask(self, prompt, pictures=()):
+    def ask(self, prompt, pictures=(), stage=None):
+        """One JSON answer. stage labels the call in the ledger (e.g. planner_vision) for per-stage usage."""
         if not self.configured:
             return None
+        self.thread_state.stage = stage
+        try:
+            return self._ask(prompt, pictures)
+        finally:
+            self.thread_state.stage = None
+
+    def _ask(self, prompt, pictures):
         content = [{"type": "text", "text": prompt}]
         content.extend({"type": "image_url", "image_url": {"url": p}} for p in pictures)
         for repair in range(2):
@@ -149,8 +158,11 @@ class Model:
                     usage = response.get("usage") or {}
                     with self.lock:
                         self.usage.append(usage)
+                    details = {"reasoning_tokens": (usage.get("completion_tokens_details") or {}).get("reasoning_tokens"),
+                               "cached_input_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens")}
                     self._record({"input_tokens": usage.get("prompt_tokens", 0) or 0,
-                                  "output_tokens": usage.get("completion_tokens", 0) or 0})
+                                  "output_tokens": usage.get("completion_tokens", 0) or 0,
+                                  **{k: v for k, v in details.items() if isinstance(v, int)}})
                     mine = getattr(self.thread_state, "usage", None)
                     if mine is not None:
                         mine["calls"] += 1
@@ -216,7 +228,8 @@ def interpret(model, request, brief=""):
         "and the question specifies projecting whole outcomes to compare positive net value). "
         "Use live_mode_misrouting_rate with unit count for a zero-live-mode-misroute audit. "
         "Exclude test-only requirements, campaign background, and the request's existing secondary metric: "
-        + request.get("secondary_metric", "") + ".\nQuestion:\n" + question + "\nCampaign brief:\n" + brief)
+        + request.get("secondary_metric", "") + ".\nQuestion:\n" + question + "\nCampaign brief:\n" + brief,
+        stage="planner_interpretation")
     if proposal:
         base["interpretation_mode"] = "model"
         for key in ("test", "creative"):

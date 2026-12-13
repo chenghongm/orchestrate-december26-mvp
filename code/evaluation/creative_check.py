@@ -50,7 +50,8 @@ def judge(model, requirements, observations, ad):
         "judge only what the creative shows, says or leaves out. Reply in JSON: status is passes, fails or "
         "unverified; quotes lists the exact passages from the record that decide it; reason is one sentence. "
         "Choose unverified when the record is silent or ambiguous.\nCondition: "
-        + json.dumps(sentences, ensure_ascii=False) + "\nInspection record: " + json.dumps(record, ensure_ascii=False))
+        + json.dumps(sentences, ensure_ascii=False) + "\nInspection record: " + json.dumps(record, ensure_ascii=False),
+        stage="evaluator_creative_judge")
     text = " ".join(" ".join(record).split()).casefold()
 
     def verdict(item):
@@ -107,5 +108,22 @@ def creative_verdicts(request, trace, source, model):
             continue
         observations = recorded_observations(source, cutoff, trace, ad, ds)
         if observations:
-            verdicts[f"{scope_id}|{ad_id}"] = judge(model, terms, observations, ad)
+            verdict = judge(model, terms, observations, ad)
+            planner = planner_judgement(trace, scope_id, ad_id)
+            if verdict["status"] in ("passes", "fails") and planner in ("passes", "fails") and planner != verdict["status"]:
+                # Two independent model readings of the same clauses and record disagree. That is an unresolved
+                # semantic question for a reviewer, not a verified violation by either side.
+                verdict = {**verdict, "status": "disputed", "own_status": verdict["status"], "planner_status": planner}
+            verdicts[f"{scope_id}|{ad_id}"] = verdict
     return verdicts
+
+
+def planner_judgement(trace, scope_id, ad_id):
+    """The planner's published model judgement for this candidate, if it made one; its rule results are not
+    readings and are left to the evaluator's own rules."""
+    for check in trace.get("candidate_checks") or ():
+        approval_record = check.get("creative_approval") or {}
+        if (check.get("scope_id"), check.get("ad_id")) == (scope_id, ad_id) and \
+                str(approval_record.get("method", "")).startswith("model"):
+            return approval_record.get("status")
+    return None
