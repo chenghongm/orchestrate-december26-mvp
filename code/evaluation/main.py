@@ -830,8 +830,14 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, default=Path("output.csv"))
     parser.add_argument("--evaluation-dir", type=Path, default=Path("code/evaluation"))
     parser.add_argument("--semantic", action="store_true", help="Use the configured model for independent extraction.")
-    parser.add_argument("--env-file", type=Path, help="Optional python-dotenv configuration for --semantic.")
+    parser.add_argument("--env-file", type=Path, help="Optional local defaults for --semantic (needs python-dotenv); exported values take precedence.")
     args = parser.parse_args()
+    if args.env_file:
+        from local_env import load_local_env
+        try:
+            load_local_env(args.env_file)
+        except (FileNotFoundError, RuntimeError) as error:
+            parser.exit(2, f"{parser.prog}: error: {error}\n")
     with args.requests.open(newline="", encoding="utf-8") as file:
         requests = list(csv.DictReader(file))
     with args.output.open(newline="", encoding="utf-8") as file:
@@ -842,9 +848,6 @@ if __name__ == "__main__":
                 row[field] = json.loads(value)
         row["unallocated_budget_usd"] = float(row["unallocated_budget_usd"])
     from models import Model
-    if args.env_file:
-        from dotenv import load_dotenv
-        load_dotenv(args.env_file, override=False)
     model = Model() if args.semantic else None
     if model is not None and not model.configured:
         model = None

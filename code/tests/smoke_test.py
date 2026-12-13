@@ -617,6 +617,24 @@ class WorkflowSmokeTests(unittest.TestCase):
         record.msecs = 125
         self.assertEqual(formatter.format(record), "1970-01-01T00:00:00.125Z WARNING API unavailable")
 
+    def test_env_file_errors_stop_both_entry_points_before_any_model_call(self):
+        missing = self.work / "missing.env"
+        present = self.work / "present.env"
+        present.write_text("ORCHESTRATE_MODEL=\n", encoding="utf-8")
+        with self.assertRaisesRegex(FileNotFoundError, "Local environment file not found"):
+            load_local_env(missing)
+        with patch.dict(sys.modules, {"dotenv": None}):
+            with self.assertRaisesRegex(RuntimeError, "requirements-dev.txt"):
+                load_local_env(present)
+        for script in ("main.py", "evaluation/main.py"):
+            result = subprocess.run([sys.executable, str(CODE_DIR / script), "--env-file", str(missing),
+                                     "--output", str(self.work / "env-out.csv"), "--evaluation-dir",
+                                     str(self.work / "env-eval")], capture_output=True, text=True,
+                                    env={**os.environ, "OPENAI_API_KEY": ""}, cwd=CODE_DIR.parent, timeout=60)
+            with self.subTest(script=script):
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("Local environment file not found", result.stdout + result.stderr)
+
     @unittest.skipUnless(find_spec("dotenv"), "optional python-dotenv dependency unavailable")
     def test_local_dotenv_preserves_exported_values(self):
         path = self.work / "developer.env"

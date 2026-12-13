@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 from agent import Planner
 from checkpoint import EXTRACTION_FILES, PLANNER_FILES, Checkpoint, fingerprint
 from evidence import Evidence, digest
+from local_env import load_local_env
 from evaluation.main import report
 from logging_config import configure_logging
 from models import Model, interpret
@@ -330,19 +331,6 @@ def run_workflow(dataset, requests_path, output_path, evaluation_dir, workers, c
     return {"cases": len(rows), "interpretations": len(interpretations), "verdicts": verdicts,
             "model_calls": len(model.usage), "resumed_cases": resumed, "failed_cases": failures,
             "uncheckpointed_cases": degraded}
-
-
-def load_local_env(path):
-    """Supply local defaults while preserving exported environment variables."""
-    if not path.is_file():
-        raise FileNotFoundError(f"Local environment file not found: {path}")
-    try:
-        from dotenv import load_dotenv
-    except ModuleNotFoundError as error:
-        if error.name != "dotenv":
-            raise
-        raise RuntimeError("Install the local dependencies from requirements-dev.txt to use --env-file.") from error
-    load_dotenv(dotenv_path=path, override=False)
 
 
 def create_sample_directory():
