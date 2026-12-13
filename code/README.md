@@ -23,57 +23,47 @@ python3 code/main.py [--case-ids … | --sample-size N] [--env-file .env] [--fre
 run_workflow
   1. select_requests     read marketing_requests.csv; group identical requests (one interpretation per group)
   2. Evidence(dataset)   read SQLite tables in 5,000-row chunks; build indexes and the dataset version hash
-  3. Model()             OpenAI-compatible API if configured, otherwise Python rules only
-  4. Checkpoint          .checkpoint/cases.jsonl: reuse cases with the same request, data, planner code and model;
-                         .checkpoint/vision.jsonl: vision answers keyed by prompt, pictures and model
+  3. Model()             OpenAI-compatible API if configured, otherwise Python rules only.
+                         Shared API slots: text 8, vision 2; a freed slot goes to planner calls before
+                         evaluator calls; on HTTP 429 a pool falls back to 4, then 1
+  4. Checkpoint          .checkpoint/: cases.jsonl (plans), extractions.jsonl (evaluator), vision.jsonl
+                         (shared answers); reused when request, data, code and model match; --fresh clears them
   │
-  ├─► [evaluator pools] Evaluation.prefetch: each request's extraction starts at once (identical
-  │       payloads share one call, at lower priority than planner calls for the shared API slots);
-  │       each case is audited as soon as its published row is final
+  │  Planner and evaluator run side by side; each finished case goes straight to the evaluator.
   │
-  ├─► [pool] interpret_group (once per group)
-  │       rules: constraint regexes + test / creative intent
-  │       model: extra constraints and test_change; every quote must occur in the question or brief
-  │
-  └─► [pool] plan(case), in batches of --batch-size; each success is checkpointed at once
-          │
-          ▼
-      Planner.analyze (agent.py), only evidence reported by as_of
-        a. screen_candidates     metrics per (scope, ad); secondary limit; exclusion reasons;
-                                 signed indivisible block → projected whole outcomes
-        b. inspect_candidates    structured frame elements inside reported playback windows vs signed conditions;
-                                 rules first, then a grounded model judgement when frames are verified
-        c. peer checks           peer deliveries named by ID, or ads of a named peer brand / "competitors"
-        d. analyze_comparisons   completed A/B tests: arms, design, attribution, copy-language check
-        e. allocate_budget       rank within scope caps, ad limits, max allocations; blocks whole or not at all
-        f. inspect → creative    target = first allocation, else best eligible candidate (marked unfunded);
-                                 new-creative brief (peers, signed must_keep) | observed change |
-                                 copy-only recommendation when the visual is unverified
-        g. test → design_test    proposed A/B: varied element, fixed factors, decision rule;
-                                 signed quote → cost, capacity, result date, largest feasible slot;
-                                 otherwise prices in the question + historical reporting lag;
-                                 test asked but nothing fundable → not_proposed with the reason
-        h. assemble_case_output  allocations, metrics, creative, comparisons, evidence refs, rationale
-                                 (plus a credit-claim assessment when the request credits one creative), trace
-          │
-          ▼
+  ├──────────────── PLANNER ─────────────────────┐   ┌──────────────── EVALUATOR (evaluation/main.py) ────────┐
+  │ [pool] interpret_group (once per group)      │   │ Evaluation.prefetch (at start, every request)          │
+  │   rules: constraint regexes + test/creative  │   │   extract_case: regex rules + model extraction         │
+  │   intent; model: extra constraints and       │   │   → merge → conflicts / unresolved / covered;          │
+  │   test_change, quotes checked                │   │   identical payloads share one call                    │
+  │ [pool] plan(case), batches of --batch-size   │   │                                                        │
+  │   Planner.analyze (agent.py), evidence       │   │ Evaluation.submit(row, trace) ◄── each finished case   │
+  │   reported by as_of only:                    │──►│   creative verdicts: own grounded judgement of the     │
+  │   a. screen_candidates  metrics per (scope,  │   │     recorded observations; disputed → REVIEW           │
+  │      ad); limits; signed blocks              │   │   audit: rebuild candidates; budget, caps, metrics,    │
+  │   b. inspect_candidates frames vs signed     │   │     dominance, citations, comparisons, test            │
+  │      conditions; rules, then grounded model  │   │     conditions, signed blocks and quotes, and each     │
+  │   c. peer and reference-extract benchmarks   │   │     ask against its output (evaluation/asks.py)        │
+  │   d. analyze_comparisons  arms, design,      │   │     → PASS / REVIEW / FAIL (failed case → FAIL)        │
+  │      attribution, copy language              │   └────────────────────────────────────────────────────────┘
+  │   e. allocate_budget  caps, limits, blocks   │
+  │   f. inspect → creative  brief | observed    │   Shared answers (vision, creative text, extraction):
+  │      change | copy-only when unverified      │   identical requests make one call; waiters share its
+  │   g. test → design_test  proposal, signed    │   result, failures included; a key gets at most two
+  │      quote, or not_proposed with the reason  │   shared attempts per run
+  │   h. assemble_case_output  rationale with    │
+  │      credit-claim and benchmark verdicts     │
+  │   each success is checkpointed at once       │
+  └──────────────────────────────────────────────┘
   retry failed cases (--case-retries); a case that still fails → placeholder row, full budget retained
   │
   ▼
   5. write_case_outputs  output.csv + scored_traces.jsonl (always written, including failed cases)
-  6. Evaluation.finish   independent evaluator (evaluation/main.py), already running beside the planner;
-                         collects the verdicts in request order (report() is the standalone equivalent)
-       extract_case      regex rules + optional model extraction → merge → conflicts / unresolved / covered
-       creative verdicts evaluator's own grounded model judgement of recorded, window-matched observations
-                         (both checkpointed in .checkpoint/extractions.jsonl)
-       audit             rebuild candidates; budget, caps, metrics, dominance, citations, comparisons,
-                         test conditions, signed blocks, signed test quote, answered asks
-                         → PASS / REVIEW / FAIL
-                         (failed case → FAIL)
-       → evaluation.md, extracted_constraints.jsonl, extraction_conflicts.jsonl, evaluation_stats.json,
-         extraction_agreement.md
-  7. usage_report        usage_report.md: provider, model, pricing basis, tokens, estimated cost; call ledger;
-                         this process's calls by stage
+  6. Evaluation.finish   wait for the remaining audits; verdicts in request order → evaluation.md,
+                         extracted_constraints.jsonl, extraction_conflicts.jsonl, evaluation_stats.json,
+                         extraction_agreement.md (report() runs the same evaluation standalone)
+  7. usage_report        usage_report.md: provider, model, pricing, tokens, cost; call ledger; by stage:
+                         calls, cache hits, tokens, slot wait and HTTP time; concurrency fallback steps
   │
   ▼
 stdout JSON summary + node timing leaderboard; runs/latest-run.json; exit 0, or 3 if any case failed
@@ -88,56 +78,46 @@ python3 code/main.py [--case-ids … | --sample-size N] [--env-file .env] [--fre
 run_workflow
   1. select_requests     读 marketing_requests.csv；相同请求归为一组（每组只解析一次意图）
   2. Evidence(dataset)   按每段 5,000 行分段读 SQLite 表；逐段建立索引和数据集版本哈希
-  3. Model()             配置了 OpenAI 兼容接口就调用模型，否则只用 Python 规则
-  4. Checkpoint          .checkpoint/cases.jsonl：请求、数据、规划代码和模型都没变的 case 直接复用；
-                         .checkpoint/vision.jsonl：视觉回答，按提示词、图片和模型做键
+  3. Model()             配置了 OpenAI 兼容接口就调用模型，否则只用 Python 规则。
+                         共享 API 并发名额：text 8、vision 2；空出的名额先给规划器、再给评估器；
+                         遇到 HTTP 429 时该类名额降到 4，再降到 1
+  4. Checkpoint          .checkpoint/：cases.jsonl（规划结果）、extractions.jsonl（评估器）、vision.jsonl
+                         （共享回答）；请求、数据、代码和模型都没变才复用；--fresh 全部清空
   │
-  ├─► [评估器线程池] Evaluation.prefetch：每个请求的抽取立即开始（相同内容只调用一次，
-  │       与规划器共用 API 并发名额时优先级较低）；
-  │       每个 case 的输出行一确定就立刻评估
+  │  规划器和评估器并行运行；每个 case 规划完成就立刻交给评估器。
   │
-  ├─► [线程池] interpret_group（每组一次）
-  │       规则：约束正则 + 测试 / 创意意图识别
-  │       模型：补充约束和 test_change；每条引文都必须出现在问题或 brief 原文中
-  │
-  └─► [线程池] plan(case)，每批 --batch-size 个；每个成功的 case 立即写入 checkpoint
-          │
-          ▼
-      Planner.analyze（agent.py），只用 as_of 之前已报告的证据
-        a. screen_candidates     按 (scope, ad) 计算指标；检查次要指标上限；标记排除原因；
-                                 签约整块预订 → 预测可得的整数结果数
-        b. inspect_candidates    在已报告的播放窗口内抽帧，得到结构化的画面元素，对照签约的创意条件；
-                                 先用规则，帧已核实但规则无法判定时再用有引文依据的模型判断
-        c. peer checks           题目点名的同行 delivery ID，或点名的同行品牌 / "competitors" 的广告
-        d. analyze_comparisons   已完成的 A/B 实验：分臂统计、设计、归因、文案语言检查
-        e. allocate_budget       在 scope 上限、广告上限、最大分配数内按排名分配；整块预订只能整块买或不买
-        f. inspect → creative    目标 = 第一个分配，否则取最佳合格候选（注明未获预算）；
-                                 新创意 brief（参考同行、签约条件原文放入 must_keep）| 已观察到的改动 |
-                                 画面无法核实时只建议改文案和 CTA
-        g. test → design_test    提议的 A/B：改变的元素、固定的因素、决策规则；
-                                 有签约报价 → 成本、人数容量、结果日期、最大可行档位；
-                                 否则用题目里的价格 + 历史报告延迟；
-                                 要求了测试但没有可投放的候选 → not_proposed 并写明原因
-        h. assemble_case_output  分配、指标、创意、对比、证据引用、理由
-                                 （请求把效果归功于某一个创意时，附上对该说法的评估）和 trace
-          │
-          ▼
+  ├──────────────── 规划器 ──────────────────────┐   ┌──────────────── 评估器（evaluation/main.py）───────────┐
+  │ [线程池] interpret_group（每组一次）          │   │ Evaluation.prefetch（开始时，对每个请求）              │
+  │   规则：约束正则 + 测试 / 创意意图；         │   │   extract_case：正则规则 + 模型抽取                    │
+  │   模型：补充约束和 test_change，引文要核对   │   │   → 合并 → 冲突 / 未解决 / 已覆盖；                    │
+  │ [线程池] plan(case)，每批 --batch-size 个    │   │   内容相同的请求只调用一次                             │
+  │   Planner.analyze（agent.py），只用 as_of    │   │                                                        │
+  │   之前已报告的证据：                         │   │ Evaluation.submit(row, trace) ◄── 每个完成的 case      │
+  │   a. screen_candidates  按 (scope, ad) 算    │──►│   创意结论：评估器自己对已记录观察做有引文依据的判断；│
+  │      指标；各类上限；签约整块                │   │     与规划器结论不一致 → REVIEW                        │
+  │   b. inspect_candidates  画面对照签约条件；  │   │   audit：独立重建候选；预算、上限、指标、被支配、      │
+  │      先规则，再有引文依据的模型判断          │   │     引用、实验对比、测试条件、签约整块和报价，         │
+  │   c. 同行与 reference extract 的 benchmark   │   │     并逐项核对每个要求与对应输出（evaluation/asks.py） │
+  │   d. analyze_comparisons  分臂、设计、归因、 │   │     → PASS / REVIEW / FAIL（失败的 case → FAIL）       │
+  │      文案语言                                │   └────────────────────────────────────────────────────────┘
+  │   e. allocate_budget  上限、限制、整块预订   │
+  │   f. inspect → creative  brief | 已观察到的  │   共享回答（视觉、创意文本、语义抽取）：
+  │      改动 | 画面未核实时只改文案             │   相同请求只调用一次；等待者共享结果（包括失败）；
+  │   g. test → design_test  提议测试、签约报价，│   同一请求每次运行最多两轮共享尝试
+  │      或 not_proposed 并写明原因              │
+  │   h. assemble_case_output  理由中含归功说法  │
+  │      评估和 benchmark 判断                   │
+  │   每个成功的 case 立即写入 checkpoint        │
+  └──────────────────────────────────────────────┘
   重试失败的 case（--case-retries）；仍失败 → 写占位行，不分配，保留全部预算
   │
   ▼
   5. write_case_outputs  output.csv + scored_traces.jsonl（总会写出，包括失败的 case）
-  6. Evaluation.finish   独立评估器（evaluation/main.py），与规划器并行运行；
-                         按请求顺序收集结论（report() 是等价的单独运行入口）
-       extract_case      正则规则 + 可选模型抽取 → 合并 → 冲突 / 未解决项 / 已覆盖项
-       creative verdicts 评估器自己的模型判断，只用与播放窗口一致的记录，引文必须能在记录中找到
-                         （两者都存入 .checkpoint/extractions.jsonl）
-       audit             独立重建候选；检查预算、上限、指标、被支配、引用、实验对比、
-                         测试条件、签约整块、签约测试报价、提问是否都有回答 → PASS / REVIEW / FAIL
-                         （失败的 case → FAIL）
-       → evaluation.md, extracted_constraints.jsonl, extraction_conflicts.jsonl, evaluation_stats.json,
-         extraction_agreement.md
-  7. usage_report        usage_report.md：服务商、模型、计价依据、token 用量、估算成本；逐次调用台账；
-                         本进程按阶段的调用统计
+  6. Evaluation.finish   等剩余的评估完成；按请求顺序输出结论 → evaluation.md、
+                         extracted_constraints.jsonl、extraction_conflicts.jsonl、evaluation_stats.json、
+                         extraction_agreement.md（report() 是单独运行同样评估的入口）
+  7. usage_report        usage_report.md：服务商、模型、计价、token、成本；逐次调用台账；按阶段统计
+                         调用、缓存命中、token、排队时间和 HTTP 耗时；并发降级记录
   │
   ▼
 stdout 输出 JSON 摘要 + 节点耗时排行；更新 runs/latest-run.json；退出码 0，有失败 case 时为 3
