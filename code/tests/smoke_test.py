@@ -1218,6 +1218,9 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertIsNone(failing.get({"question": "q"}, fail))  # the second and last shared attempt
         self.assertIsNone(failing.get({"question": "q"}, lambda: {"rules": [1]}))
         self.assertEqual((len(attempts), failing.exhausted), (2, 1))
+        # Clearing the cache also forgets the failed attempts, so an exhausted payload is asked again.
+        failing.cache.clear()
+        self.assertEqual(failing.get({"question": "q"}, lambda: {"rules": [2]}), {"rules": [2]})
         recovering = SemanticCache()
         self.assertIsNone(recovering.get({"question": "q"}, lambda: None))
         self.assertEqual(recovering.get({"question": "q"}, lambda: {"rules": [1]}), {"rules": [1]})

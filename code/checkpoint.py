@@ -173,7 +173,10 @@ class ResponseCache:
             flight["done"].set()
 
     def clear(self):
+        """Forget saved answers and failed-attempt counts, so every key can be asked again. A call still in flight
+        finishes and is shared with its waiters as usual."""
         with self.lock:
             self.entries.clear()
+            self.failed.clear()
             if self.path:
                 self.path.unlink(missing_ok=True)
