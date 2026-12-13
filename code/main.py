@@ -20,7 +20,7 @@ from checkpoint import EXTRACTION_FILES, PLANNER_FILES, Checkpoint, ResponseCach
 from evidence import Evidence, digest
 from local_env import load_local_env
 from evaluation.main import Evaluation, report
-from logging_config import configure_logging
+from logging_config import configure_logging, display_path
 from models import Model, interpret
 from node_trace import NodeTrace
 
@@ -326,7 +326,7 @@ def failed_case_output(request, error, attempts):
 def run(dataset, requests_path, output_path, evaluation_dir, workers=8, case_ids=(),
         batch_size=DEFAULT_BATCH_SIZE, case_retries=DEFAULT_CASE_RETRIES, resume=True):
     nodes = NodeTrace(evaluation_dir / "node_trace.jsonl")
-    LOGGER.info("Node trace: %s", nodes.path.resolve())
+    LOGGER.info("Node trace: %s", display_path(nodes.path))
     try:
         return run_workflow(dataset, requests_path, output_path, evaluation_dir, workers, case_ids, nodes,
                             batch_size, case_retries, resume)
@@ -627,8 +627,8 @@ def main():
         "explicit IDs" if subset else "full")
     index_path = write_run_index(mode, log_path, error_path, output_path)
     LOGGER.info("Workflow started. Test type: %s. Runtime log: %s. Error log: %s",
-                mode, log_path.resolve(), error_path.resolve(), extra=RUN_SUMMARY)
-    LOGGER.info("Latest run index: %s", index_path)
+                mode, display_path(log_path), display_path(error_path), extra=RUN_SUMMARY)
+    LOGGER.info("Latest run index: %s", display_path(index_path))
     if subset:
         LOGGER.info("Selected %d cases (%s): %s", len(case_ids), mode, ", ".join(case_ids),
                     extra=RUN_SUMMARY)

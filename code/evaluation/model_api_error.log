@@ -1,3 +1,12 @@
-2026-12-12T19:41:27.197Z WARNING Model API unavailable: missing OPENAI_API_KEY, ORCHESTRATE_MODEL. Using local Python fallback.
-2026-12-12T19:41:27.414Z WARNING Offline test: simulating HTTP 429 retry exhaustion; no live API request.
-2026-12-12T19:41:27.415Z WARNING Model API call failed: reason=http_429 attempts=3. Continuing without this model result.
+2026-12-13T08:19:54.440Z INFO Workflow started. Test type: full. Runtime log: runs/final-llm-2026-12-13-d865f79/model_api_run.log. Error log: runs/final-llm-2026-12-13-d865f79/model_api_error.log
+2026-12-13T08:19:54.576Z INFO Model mode: API configured.
+2026-12-13T08:19:54.577Z INFO Processing 500 cases in 329 request groups with up to 8 active case workers, 50 cases per batch.
+2026-12-13T08:20:12.661Z WARNING Model API attempt failed: reason=transport_or_response attempt=1/3; retrying in 2.0s.
+2026-12-13T08:24:42.493Z WARNING Frame observation for media/cursor/review-agent-work-faster-1594766782215046.mp4 treated as unchecked: 2 of 5 sent frames undescribed.
+2026-12-13T08:24:42.496Z WARNING Frame observation for media/cursor/review-agent-work-faster-1594766782215046.mp4 treated as unchecked: 2 of 5 sent frames undescribed.
+2026-12-13T08:26:41.624Z WARNING Frame observation for media/cursor/review-agent-work-faster-1594766782215046.mp4 treated as unchecked: 1 of 5 sent frames undescribed.
+2026-12-13T08:26:41.626Z WARNING Frame observation for media/cursor/review-agent-work-faster-1594766782215046.mp4 treated as unchecked: 1 of 5 sent frames undescribed.
+2026-12-13T08:29:47.317Z INFO API summary: request attempts=1032; successful responses=1023; response rate=99.1%; final model failures=0.
+2026-12-13T08:30:36.492Z WARNING Model API attempt failed: reason=transport_or_response attempt=1/3; retrying in 1.8s.
+2026-12-13T08:32:11.521Z INFO Workflow completed. Test type: full; cases completed=500/500; execution success rate=100.0%.
+2026-12-13T08:32:11.521Z INFO Evaluation summary: pass=419; review=81; fail=0; pass rate=83.8%.

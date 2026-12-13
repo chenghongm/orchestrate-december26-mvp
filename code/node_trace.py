@@ -8,6 +8,8 @@ from itertools import count
 from threading import Lock
 from time import perf_counter
 
+from logging_config import display_path
+
 LOGGER = logging.getLogger(__name__)
 SUMMARY_FIELDS = ("function", "calls", "total_ms", "avg_ms", "max_ms",
                   "succeeded", "failed", "other")
@@ -62,7 +64,7 @@ class NodeTrace:
         with path.open("w", encoding="utf-8", newline="") as file:
             writer = csv.DictWriter(file, SUMMARY_FIELDS, lineterminator="\n")
             writer.writeheader()
-            LOGGER.info("Node timing summary (descending total_ms). CSV: %s", path.resolve())
+            LOGGER.info("Node timing summary (descending total_ms). CSV: %s", display_path(path))
             for rank, row in enumerate(ordered, start=1):
                 row["avg_ms"] = row["total_ms"] / row["calls"]
                 for field in ("total_ms", "avg_ms", "max_ms"):

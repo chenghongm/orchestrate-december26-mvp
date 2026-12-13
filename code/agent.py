@@ -9,7 +9,6 @@ import subprocess
 from collections import defaultdict
 from decimal import Decimal
 from functools import lru_cache
-from pathlib import Path
 
 from checkpoint import ResponseCache
 from constraints import COMPARISONS, booking_economics, net_value, restriction_matches

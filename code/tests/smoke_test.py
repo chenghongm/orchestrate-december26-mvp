@@ -23,7 +23,7 @@ from checkpoint import ResponseCache
 from evidence import Evidence
 from evaluation.main import audit, extract_case, report
 from evaluation.extraction import extract
-from logging_config import UTCFormatter
+from logging_config import UTCFormatter, display_path
 from main import FIELDS, load_local_env, run, select_requests
 from planning_context import peer_extracts
 from models import Model, interpret
@@ -43,6 +43,12 @@ def inspect_fresh(planner, path, start, end):
 
 
 class WorkflowSmokeTests(unittest.TestCase):
+    def test_log_paths_do_not_reveal_the_home_directory(self):
+        self.assertEqual(display_path(Path.cwd() / "runs" / "a.log"), str(Path("runs") / "a.log"))
+        with tempfile.TemporaryDirectory(dir=Path.home()) as home_dir:
+            self.assertTrue(display_path(Path(home_dir) / "x.log").startswith("~/"))
+        self.assertNotIn(str(Path.home()), display_path(Path.home() / "elsewhere" / "x.log"))
+
     @classmethod
     def setUpClass(cls):
         cls.dataset = Path(os.environ.get("ORCHESTRATE_TEST_DATASET", CODE_DIR.parent / "dataset"))
@@ -1265,6 +1271,33 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertEqual(canonical_constraint({**real, "dimension": "ad_id", "values": ["ad_7"]})["values"], ["ad_7"])
         country = {**invented, "dimension": "country", "values": ["US"]}
         self.assertEqual(canonical_constraint(country)["values"], ["US"])
+
+    def test_case_433_invented_scope_restriction_no_longer_blocks_the_rollout(self):
+        # Full run 73df42a: the interpretation model answered case_433 with an allow-list of scope "general-guide".
+        # Every placement was blocked, the $140 budget was held, and the evaluator failed the hold. Replay that
+        # exact answer: the invented restriction is dropped and ad_24 is funded up to its cap.
+        request = select_requests(self.dataset / "marketing_requests.csv", ("case_433",))[0]
+        answer = {"test": True, "creative": True, "constraints": [
+            {"kind": "allocation_restriction", "source_text": "US general-guide rollout", "dimension": "country",
+             "mode": "allow", "values": ["US"], "source": "question"},
+            {"kind": "allocation_restriction", "source_text": "US general-guide rollout", "dimension": "scope_id",
+             "mode": "allow", "values": ["general-guide"], "source": "question"}]}
+        model = Mock(configured=True, url="https://example.invalid/v1")
+        model.name = "regression-433"
+        model.ask.side_effect = lambda prompt, pictures=(), stage=None: (
+            deepcopy(answer) if stage == "planner_interpretation" else None)
+        intent = interpret(model, request)
+        self.assertEqual([(c["dimension"], c["values"]) for c in intent["constraints"]
+                          if c["kind"] == "allocation_restriction"], [("country", ["US"])])
+        planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "case_433-regression.jsonl"))
+        row, trace = planner.analyze(request, intent)
+        self.assertEqual([(a["ad_variant_id"], a["scope"]["scope_id"], a["allocation_usd"])
+                          for a in row["allocations_json"]], [("ad_24", "scope_253", 110.0)])
+        self.assertNotIn("ALLOCATION_RESTRICTION", json.dumps([c["reasons"] for c in trace["candidate_checks"]
+                                                                if c["scope_id"] == "scope_253"]))
+        verdict, note = audit(request, row, trace, self.store, extract_case(request, self.store))
+        self.assertNotEqual(verdict, "FAIL", note)
+        self.assertNotIn("Unsupported full budget hold", note)
 
     def test_region_names_match_without_a_leading_article_or_country(self):
         from constraints import restriction_matches

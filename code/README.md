@@ -1,12 +1,35 @@
 # Orchestrate MVP
 
-Use Python 3.10 or newer. Run from the checkout with the supplied kickoff dataset.
+## Setup and reproduction
+
+Requirements: Python 3.10 or newer, and FFmpeg for video frames. The solution uses only the standard library; `python-dotenv` (in `requirements-dev.txt`) is needed only for `--env-file`.
+
+1. Copy `.env.example` to `.env` and fill in `OPENAI_API_KEY` and `ORCHESTRATE_MODEL`. Leave them blank to run the Python rules only, without a model.
+2. Reproduce `output.csv` and the reports from the repository root:
 
 ```sh
-python3 code/main.py
+python3 -m pip install -r code/requirements-dev.txt
+python3 code/main.py --env-file .env --fresh
 ```
 
-When running the extracted solution archive, use `python3 main.py --dataset /path/to/dataset --output output.csv --evaluation-dir evaluation`. The dataset is excluded from the archive.
+This writes `output.csv` at the root and `evaluation.md`, `usage_report.md` and `scored_traces.jsonl` to `code/evaluation/`. To get dollar costs in the usage report, also set the two price variables.
+
+From the extracted solution archive, pass the dataset location instead: `python3 main.py --env-file .env --dataset /path/to/dataset --output output.csv --evaluation-dir evaluation`. The dataset is not in the archive.
+
+The submitted run used `gpt-6.2-sol` through the OpenAI API, with text concurrency 8 and vision 2: 500 cases, 1,168 calls, 12.3 minutes, about $5.69 at $2 / $10 per million input / output tokens (see `evaluation/usage_report.md`).
+
+## How completed comparisons are used
+
+- Allocation ranks each eligible placement on its own delivery results reported by `as_of`. A comparison's arms are deliveries, so their results count for the ads they ran.
+- `analyze_comparisons` reports both arms (spend, outcomes, primary and secondary metrics), what changed and what was held fixed, and whether the design isolates one change. A causal claim is made only for a verified, randomized, single-change comparison.
+- A finding says whether the rollout uses an ad from the comparison, or why creative restrictions defer it. A request that credits one creative gets a "Credit claim:" assessment against these designs.
+- When more evidence would change the decision, a follow-up test is proposed with one varied element, fixed factors, a decision rule, and cost and timing from the request or the signed quote.
+
+## Cost and reproducibility
+
+- Model answers vary between runs: interpretation of request wording, creative judgements and creative wording. Small batches showed unspent budget moving by about $100–$160 between identical runs. The evaluator's verdicts make such differences visible case by case.
+- Rules without a model (blank key) are deterministic: 407 PASS and 93 REVIEW on the kickoff data.
+- `--fresh` replans everything. Without it, a rerun reuses checkpointed cases and shared answers whose request, data, code and model are unchanged, so an interrupted run resumes without paying twice.
 
 API: `main.run(dataset, requests_path, output_path, evaluation_dir, workers=8, case_ids=(), batch_size=50, case_retries=1, resume=True)`, with `pathlib.Path` arguments. The steps and output files are in the workflow below.
 

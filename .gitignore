@@ -19,6 +19,7 @@ __pycache__/
 /code/evaluation/extracted_constraints.jsonl
 /code/evaluation/extraction_conflicts.jsonl
 /code/evaluation/evaluation_stats.json
+/code/evaluation/node_trace.jsonl
 
 /runs/
 sync-personal.sh
