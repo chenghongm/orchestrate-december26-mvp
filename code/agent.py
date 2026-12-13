@@ -11,7 +11,7 @@ from pathlib import Path
 
 from constraints import COMPARISONS, booking_economics, net_value, restriction_matches
 from creative_evidence import (NOTES, SIGN_OFF, approval, playback_windows, representative_times, reviewed_windows,
-                               signed_requirements, window_label)
+                               signed_clauses, window_label)
 from evidence import latest
 from experiment_design import experiment_design
 from language import copy_language, matches as language_matches
@@ -123,7 +123,10 @@ def screen_observation(result, reference, path):
         if not isinstance(frame_record, dict) or not isinstance(frame_record.get("elements"), list):
             continue
         at = frame_record.get("timestamp_ms")
-        label = f"At {at / 1000:.3f}s" if isinstance(at, (int, float)) and not isinstance(at, bool) else "In the frame"
+        image = frame_record.get("image")
+        label = (f"At {at / 1000:.3f}s" if isinstance(at, (int, float)) and not isinstance(at, bool) else
+                 f"In image {image}" if isinstance(image, int) and not isinstance(image, bool) and image > 0 else
+                 "In the frame")
         kept = []
         for raw in frame_record["elements"]:
             element = screen_element(raw)
@@ -341,7 +344,8 @@ class Planner:
                 ad_id, scope_id = candidate["ad_id"], candidate["scope_id"]
                 ad = self.store.ads[ad_id]
                 limits = self.store.ad_constraints(scope_id, ad_id, cutoff)
-                requirements = signed_requirements(request["question"], limits)
+                clauses = signed_clauses(request["question"], limits)
+                requirements = clauses["creative"]
                 eligible = not any(reason in candidate["reasons"] for reason in ("NON_CLIENT_AD", "SCOPE_INELIGIBLE"))
                 examined = []
                 for delivery in candidate["deliveries"]:
@@ -361,7 +365,7 @@ class Planner:
                 if eligible and requirements:
                     verdict = approval(requirements, examined, ad)
                     candidate["creative_approval"] = {"status": verdict, "requirements": requirements,
-                                                      "method": "rule"}
+                                                      "record_backed": clauses["record_backed"], "method": "rule"}
                     if verdict == "unverified" and examined and all(o.get("status") == "verified" for o in examined):
                         judged = self.judge_requirements(requirements, examined, ad)
                         if judged:
@@ -706,18 +710,16 @@ class Planner:
         """
         if not self.model.configured:
             return None
-        terms = [part for text in requirements for part in re.split(r"(?<=[.!?])\s+", text)
-                 if re.search(r"\b(?:requir\w*|approv\w*|sign\w*|clear\w*|must|visible|display\w*|show\w*|use)\b",
-                              part, re.I)]
         facts = [o["detail"] for o in observations if o.get("detail")]
         facts += [text for o in observations for text in o.get("visible_text", ())]
         facts += [f"Catalog copy: {ad['ad_copy']}", f"CTA: {ad['cta']}"]
         answer = self.model.ask(
             "Decide whether the delivered creative meets each signed placement requirement, using only the "
-            "recorded observations and copy. Return JSON with status (passes, fails or unverified) for all the "
+            "recorded observations and copy. The signed record itself establishes the sign-off, handoff and "
+            "approved package; judge only what the creative shows, says or leaves out. Return JSON with status (passes, fails or unverified) for all the "
             "requirements together, evidence (exact quotes copied from the observations or copy) and reason; you may "
             "add a requirements list with the same fields per requirement. Use unverified when the observations "
-            "do not show enough to decide.\nRequirements: " + json.dumps(terms or requirements, ensure_ascii=False)
+            "do not show enough to decide.\nRequirements: " + json.dumps(requirements, ensure_ascii=False)
             + "\nObservations and copy: " + json.dumps(facts, ensure_ascii=False))
         if not isinstance(answer, dict):
             return None
@@ -843,19 +845,25 @@ class Planner:
                 pictures = [frame(source, ms / 1000) for ms in times]
                 reference = f"{window_label(window)} (frames {', '.join(f'{ms / 1000:.3f}s' for ms in times)})"
             else:
-                pictures = ["data:image/jpeg;base64," + base64.b64encode(source.read_bytes()).decode()]
-                reference = "image"
+                # A gallery or carousel ad stores one image path per line; every image is shown to the model.
+                files = [self.dataset / line.strip() for line in path.splitlines() if line.strip()]
+                pictures = ["data:image/jpeg;base64," + base64.b64encode(item.read_bytes()).decode() for item in files]
+                reference = "image" if len(files) == 1 else f"images 1–{len(files)}"
         except (OSError, subprocess.SubprocessError):
             return None
+        images = len(pictures) if not times else 0
+        order = (f"Frame timestamps in order (ms): {times}." if times else
+                 f"The {images} images are the ad's gallery cards in order; give each frame its image number "
+                 "(1-based) and a null timestamp_ms." if images > 1 else "")
         result = self.model.ask(
             "List what is visible in each supplied frame as structured elements. Return JSON: frames, a list of "
-            "{timestamp_ms, elements}; each element is {kind, description, text}. kind is one of "
+            "{timestamp_ms, image, elements}; each element is {kind, description, text}. kind is one of "
             + ", ".join(ELEMENT_KINDS) + ". description is a short depiction of what is seen (at most "
             f"{MAX_DESCRIPTION_WORDS} words, no quotation marks, no effects, causes, results or judgements). text is "
             "the exact on-screen text of that element, or null. Also return price_visible: true if an actual price "
             "is readable, false if the frames show none, null if you cannot tell. Do not infer audio, unsampled "
-            f"frames, eligibility, approvals, records, performance or recommendations. Frame timestamps in order "
-            f"(ms): {times}. Elements the reviewer cares about: {focus_terms(question)}", pictures)
+            f"frames, eligibility, approvals, records, performance or recommendations. {order} "
+            f"Elements the reviewer cares about: {focus_terms(question)}", pictures)
         return screen_observation(result, reference, path)
 
     def creative(self, allocation, observation, question, funded=True, reasons=(), peers=(), metrics=None,

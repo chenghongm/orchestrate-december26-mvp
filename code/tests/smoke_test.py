@@ -1403,6 +1403,91 @@ class WorkflowSmokeTests(unittest.TestCase):
         self.assertIn("a phone resting on a wooden table", published)
         self.assert_no_claims(published)
 
+    def test_signed_terms_split_into_creative_and_record_backed_clauses(self):
+        from creative_evidence import SIGN_OFF, signed_clauses
+        handoff = ("Signed trafficking handoff for both trial variants in this placement. The training-story slot "
+                   "needs the forward-facing outdoor running footage with the training caption. A fit-only side "
+                   "profile does not satisfy this placement. The approved package uses the delivered ad and its "
+                   "associated asset, caption, and CTA. Apply the limit to the footage that actually played in this "
+                   "placement.")
+        self.assertEqual(signed_clauses("", [{"reason": handoff}]), {
+            "creative": ["The training-story slot needs the forward-facing outdoor running footage with the "
+                         "training caption.", "A fit-only side profile does not satisfy this placement."],
+            "record_backed": ["Signed trafficking handoff for both trial variants in this placement.",
+                              "The approved package uses the delivered ad and its associated asset, caption, and "
+                              "CTA.", "Apply the limit to the footage that actually played in this placement."]})
+        # Clearance that names what it covers is a creative condition, not a record statement.
+        for text in ("The current price-led slot is cleared only if the starting monthly price is legible.",
+                     "The trade-in slot is cleared for the light silver device hero.",
+                     "The discussion-only framing is outside its clearance."):
+            with self.subTest(text=text):
+                self.assertEqual(signed_clauses("", [{"reason": "Signed placement sign-off note. " + text}])
+                                 ["creative"], [text])
+        # Only the "placement approval requires" sentence of a question is a term, not the request around it.
+        question = ("Which existing ad can we fund, and what exactly should we keep visible? Placement approval "
+                    "requires the shipped creative to use the season explainer. Count one eligible open.")
+        self.assertEqual(signed_clauses(question, [])["creative"],
+                         ["Placement approval requires the shipped creative to use the season explainer."])
+        # Every signed record in the dataset keeps at least one creative condition, and no record-backed clause
+        # makes a demand of the creative.
+        reasons = {r["reason"] for rows in self.store.limits.values() for r in rows
+                   if r["reason"] and SIGN_OFF.search(r["reason"])}
+        self.assertTrue(reasons)
+        for reason in reasons:
+            clauses = signed_clauses("", [{"reason": reason}])
+            with self.subTest(reason=reason[:60]):
+                self.assertTrue(clauses["creative"])
+                self.assertFalse([c for c in clauses["record_backed"] if re.search(r"\b(?:must|needs?|show)\b", c)])
+
+    def test_creative_judges_see_only_creative_clauses(self):
+        from creative_evidence import signed_clauses
+        from evaluation.creative_check import judge
+        handoff = ("Signed trafficking handoff for both trial variants in this placement. The still must visibly "
+                   "show a light upper and contrasting Swoosh. The approved package uses the delivered ad and its "
+                   "associated asset, caption, and CTA.")
+        requirements = signed_clauses("", [{"reason": handoff}])["creative"]
+        observations = [{"status": "verified", "detail": "In the frame: product: white shoe with a black Swoosh.",
+                         "visible_text": []}]
+        ad = {"ad_copy": "Run light.", "cta": "Shop Now"}
+        model = Mock(configured=True)
+        model.ask.return_value = {"status": "passes", "evidence": ["white shoe with a black Swoosh"], "reason": "ok"}
+        planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "judge-clauses.jsonl"))
+        self.assertEqual(planner.judge_requirements(requirements, observations, ad)["status"], "passes")
+        model.ask.return_value = {"status": "passes", "quotes": ["white shoe with a black Swoosh"], "reason": "ok"}
+        self.assertEqual(judge(model, requirements, observations, ad)["status"], "passes")
+        for call in model.ask.call_args_list:
+            prompt = call.args[0]
+            self.assertIn("The still must visibly show a light upper and contrasting Swoosh.", prompt)
+            self.assertNotIn("Signed trafficking handoff", prompt)
+            self.assertNotIn("approved package uses", prompt)
+            self.assertRegex(prompt, r"signed record itself")
+
+    def test_gallery_ad_is_inspected_image_by_image(self):
+        path = self.store.ads["ad_33"]["media_path"]
+        files = [line for line in path.splitlines() if line.strip()]
+        self.assertEqual(len(files), 8)
+        model = Mock(configured=True)
+        model.ask.return_value = {"price_visible": False, "frames": [
+            {"timestamp_ms": None, "image": 1, "elements": [{"kind": "product", "description": "Several case colors",
+                                                              "text": None}]},
+            {"timestamp_ms": None, "image": 2, "elements": [{"kind": "hand", "description": "Hand holding a dark-red case",
+                                                              "text": None}]}]}
+        planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "gallery.jsonl"))
+        observation = Planner.inspect_model.__wrapped__(planner, path, None, None, "Which card should lead?")
+        prompt, pictures = model.ask.call_args.args
+        self.assertEqual(len(pictures), 8)
+        self.assertIn("8 images are the ad's gallery cards in order", prompt)
+        self.assertEqual(observation["reference"], "images 1–8")
+        self.assertIn("In image 1: product: Several case colors.", observation["detail"])
+        self.assertIn("In image 2: hand: Hand holding a dark-red case.", observation["detail"])
+        self.assertIs(observation["price_visible"], False)
+        # A single image keeps the plain frame label and the prompt names no gallery.
+        single = self.store.ads["ad_63"]["media_path"]
+        Planner.inspect_model.__wrapped__(planner, single, None, None, "q")
+        prompt, pictures = model.ask.call_args.args
+        self.assertEqual(len(pictures), 1)
+        self.assertNotIn("gallery cards", prompt)
+
     def test_extraction_agreement_diagnostics_are_deterministic(self):
         from evaluation.extraction import Extraction, diagnostics
 

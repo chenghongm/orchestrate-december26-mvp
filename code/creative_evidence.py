@@ -69,11 +69,44 @@ def reviewed_windows(dataset, path, windows):
     }
 
 
+SENTENCE = re.compile(r"(?<=[.!?])\s+")
+# A sentence that states the sign-off itself or its scope. The signed record is that evidence; a frame cannot add to it.
+RECORD_BACKED = re.compile(
+    r"\b(?:signed|sign[- ]?off|handoff|clear(?:ed|ance)|inventory (?:is|was|confirmed)|approved package|"
+    r"apply the limit|separate placement|cross-check|"
+    # Status of the paperwork rather than of the creative: a pending renewal, a proposal, a superseded spec.
+    r"pending|booking proposal|follow-up only|superseded|after this report)\b", re.I)
+# A sentence that asks something of the creative: what it must use, show, keep or leave out.
+CREATIVE_DEMAND = re.compile(
+    r"\b(?:needs?|requires? the (?:shipped )?creative|show|keep|start on|send no|must|use the|uses? (?!the delivered)|"
+    r"visible|not satisfy|outside this booking|not in this booking|cannot use this booking|only the|"
+    # Clearance that names what it covers ("cleared only if the price is legible", "cleared for the silver hero").
+    r"only (?:if|for)|available if|cleared (?:for|the|under)|version cleared|outside (?:its|this) clearance)\b", re.I)
+PERMISSION = re.compile(r"\bmay\b|\bis fine\b|\bfor (?:production )?reference\b", re.I)
+
+
+def signed_clauses(question, limits):
+    """Split signed placement terms into clauses: creative conditions to check, and clauses the record carries.
+
+    Only the "placement approval requires" sentence of the question is a term; the rest of the question is the
+    request. A clause that states the sign-off, its scope or a permission is backed by the signed record itself.
+    """
+    sentences = [part.strip() for r in limits if SIGN_OFF.search(r["reason"] or "")
+                 for part in SENTENCE.split(r["reason"].strip()) if part.strip()]
+    sentences += [part.strip() for part in SENTENCE.split(question)
+                  if re.search(r"\bplacement approval requires\b", part, re.I)]
+    creative, record = [], []
+    for sentence in dict.fromkeys(sentences):
+        demand = CREATIVE_DEMAND.search(sentence)
+        backed = (RECORD_BACKED.search(sentence) and not demand) or (PERMISSION.search(sentence) and not
+                                                                     re.search(r"\bmust\b", sentence, re.I))
+        (record if backed else creative).append(sentence)
+    return {"creative": creative, "record_backed": record}
+
+
 def signed_requirements(question, limits):
-    rules = [r["reason"] for r in limits if SIGN_OFF.search(r["reason"] or "")]
-    if re.search(r"\bplacement approval requires\b", question, re.I):
-        rules.append(question)
-    return list(dict.fromkeys(rules))
+    """The creative conditions of the signed placement terms, one clause each."""
+    return signed_clauses(question, limits)["creative"]
 
 
 def approval(requirements, observations, ad):

@@ -11,8 +11,6 @@ from collections import defaultdict
 
 from creative_evidence import approval, playback_windows, reviewed_windows, signed_requirements
 
-REQUIREMENT_TERMS = re.compile(r"\b(?:requir\w*|approv\w*|sign\w*|clear\w*|must|visible|display\w*|show\w*|use)\b",
-                               re.I)
 
 
 def inspection_digest(trace):
@@ -42,14 +40,14 @@ def recorded_observations(source, cutoff, trace, ad, deliveries):
 
 
 def judge(model, requirements, observations, ad):
-    sentences = [part for text in requirements for part in re.split(r"(?<=[.!?])\s+", text)
-                 if REQUIREMENT_TERMS.search(part)] or list(requirements)
+    sentences = list(requirements)  # already one signed creative clause each
     record = [o["detail"] for o in observations if o.get("detail")]
     record += [text for o in observations for text in o.get("visible_text", ())]
     record += [f"Ad copy: {ad.get('ad_copy')}", f"Call to action: {ad.get('cta')}"]
     answer = model.ask(
         "You are auditing a media plan. For the signed creative condition below, decide from the inspection "
-        "record alone whether the shipped creative satisfies it. Reply in JSON: status is passes, fails or "
+        "record alone whether the shipped creative satisfies it. The signed record itself is the sign-off; "
+        "judge only what the creative shows, says or leaves out. Reply in JSON: status is passes, fails or "
         "unverified; quotes lists the exact passages from the record that decide it; reason is one sentence. "
         "Choose unverified when the record is silent or ambiguous.\nCondition: "
         + json.dumps(sentences, ensure_ascii=False) + "\nInspection record: " + json.dumps(record, ensure_ascii=False))
