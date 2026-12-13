@@ -548,6 +548,11 @@ class WorkflowSmokeTests(unittest.TestCase):
             ("case_127", "The cut may have influenced costs. We cannot isolate the CTA effect.", "PASS"),
             ("case_41", "The CTA drove the lower cost.", "FAIL"),
             ("case_41", "The opening caption caused the difference in this randomized comparison.", "PASS"),
+            ("case_41", "The lower cost is attributable to the CTA.", "FAIL"),
+            # Evidence wording and measurement terms are not causal claims.
+            ("case_127", "No cut can be cleared to go live today from the supplied frames alone.", "PASS"),
+            ("case_127", "Compare arms on the share of attributed new installs that produce a credited order.",
+             "PASS"),
         ):
             with self.subTest(case=case, added=added):
                 request = requests[case]
@@ -841,6 +846,73 @@ class WorkflowSmokeTests(unittest.TestCase):
                         directory, case_ids=ids, case_retries=0, resume=False)
         self.assertEqual(fresh["resumed_cases"], 0)
         self.assertEqual(sorted(calls), sorted(ids))
+
+    def test_definitions_and_test_conditions_are_not_unresolved_rollout_rules(self):
+        from evaluation.extraction import classify_unresolved
+        brief = self.store.briefs["campaign_03"]
+        definition = ("A person clicks the ad, installs the app for the first time within 24 hours, and places their "
+                      "first paid in-app order within 48 hours of that install. The order must be fulfilled at a "
+                      "participating store.")
+        self.assertIn(definition, brief)
+        for source_id, text, expected in (
+            ("campaign_03", definition, "measurement_definition"),
+            ("campaign_03", "The order must be fulfilled at a participating store.", "measurement_definition"),
+            ("case_1", "Divide audited bookings from qualified companies by all audited demo bookings. "
+                       "This booking audit includes people who later did not attend.", "measurement_definition"),
+            ("case_1", "Book at most one complete block at its signed amount. No partial blocks.", "block_booking"),
+            ("case_1", "Account note: Recommend a follow-up creative test for ad_46 only if the current cohort "
+                       "has a settled count of zero.", "test_condition"),
+            # Requirements that still need an interpretation stay unresolved.
+            ("case_1", "The audited rate must be at least 82%.", None),
+            ("case_1", "Placement approval requires the shipped creative to use Apple Watch close-up.", None),
+            ("campaign_03", "Spend only in eligible stores.", None),
+            ("case_1", "Recommend a follow-up test for ad_46 only if its settled count is zero, then fund it.", None),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(classify_unresolved({"source_id": source_id, "source_text": text}, brief), expected)
+
+    def test_complete_block_rule_is_checked_against_signed_bookings(self):
+        request = select_requests(self.dataset / "marketing_requests.csv", ("case_54",))[0]
+        model = Mock(configured=False)
+        model.ask.return_value = None
+        planner = Planner(self.store, self.dataset, model, NodeTrace(self.work / "blocks.jsonl"))
+        row, _ = planner.analyze(request, interpret(model, request))
+        extraction = extract_case(request, self.store)
+        self.assertTrue(any(item["covered_as"] == "block_booking" for item in extraction.covered))
+        # ad_41's signed $150 block projects floor(150 * 108 / 1453.08) = 11 outcomes; ad_42's $71 block, 7.
+        for ad_id, amount, failure in (
+            ("ad_42", 71, "ad_41/scope_336 projects 11 outcomes"),  # complete block, fewer outcomes
+            ("ad_41", 100, "instead of its complete $150.0 block"),  # partial block
+            ("ad_41", 150, None),
+        ):
+            changed = deepcopy(row)
+            changed["allocations_json"] = [{"ad_variant_id": ad_id, "scope": {"scope_id": "scope_336"},
+                                            "allocation_usd": amount}]
+            changed["unallocated_budget_usd"] = float(request["budget_usd"]) - amount
+            changed["evidence_refs_json"].append({"source_id": "ad-limit_713", "detail": "Signed $150 block."})
+            verdict, detail = audit(request, changed, {}, self.store, extraction)
+            with self.subTest(ad_id=ad_id, amount=amount):
+                if failure:
+                    self.assertEqual(verdict, "FAIL", detail)
+                    self.assertIn(failure, detail)
+                else:
+                    self.assertNotIn("block", detail)
+                    self.assertNotIn("projects", detail)
+
+    def test_follow_up_test_condition_requires_a_zero_settled_count(self):
+        from evaluation.extraction import Extraction
+        from evaluation.main import Candidate, check_test_conditions
+        from decimal import Decimal
+        extraction = Extraction(test_conditions=[{"ad_id": "ad_9", "requires_settled_count": 0,
+                                                  "source_id": "case_1", "source_text": "..."}])
+        row = {"comparisons_json": [{"status": "proposed", "base_ad_variant_id": "ad_9"}]}
+        for count, outcome in ((0, None), (4, "settled count is 4"), (None, "Cannot verify the settled count")):
+            failures, review = [], []
+            candidate = Candidate("scope_1", "ad_9", Decimal(100), count=count)
+            check_test_conditions(extraction, {("scope_1", "ad_9"): candidate}, row, failures, review)
+            with self.subTest(count=count):
+                self.assertEqual(failures + review, [] if outcome is None else [next(
+                    message for message in failures + review if outcome in message)])
 
     def test_usage_report_names_provider_and_pricing_basis(self):
         from types import SimpleNamespace

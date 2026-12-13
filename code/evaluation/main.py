@@ -17,7 +17,7 @@ if __package__ in (None, ""):
 from constraints import booking_economics
 from creative_evidence import approval, playback_windows, reviewed_windows, signed_requirements
 from evaluation.comparisons import check_comparisons
-from evaluation.extraction import Extraction, extract, merge
+from evaluation.extraction import BLOCK_RESTATEMENT, SENTENCES, Extraction, extract, merge
 from evidence import Evidence
 from planning_context import peer_extracts
 
@@ -58,11 +58,14 @@ def secondary_counts(source, deliveries, metric, cutoff):
     return sum(r["numerator"] for r in reports), sum(r["denominator"] for r in reports), ids
 
 
-def unresolved_rollout(request, rules):
+def unresolved_rollout(request, rules, block_checked=False):
     question = request["question"]
     if any(rule["kind"] == "full_budget_reservation" for rule in rules):
         question = re.sub(r"[^.!?]*\b(?:leave|retain|hold)\b[^.!?]*\bpositive net value\b[^.!?]*[.!?]?",
                           "", question, flags=re.I)
+    if block_checked:
+        # The complete-block rule is verified against the signed booking records by check_blocks.
+        question = " ".join(part for part in SENTENCES.split(question) if not BLOCK_RESTATEMENT.search(part))
     for rule in rules:
         for quote in rule.get("sources", [rule]):
             question = question.replace(quote["source_text"], "")
@@ -84,6 +87,10 @@ def unresolved_rollout(request, rules):
     structured_limit = decimal(request["secondary_limit_pct"])
     return any(decimal(match[1]) != structured_limit for match in re.finditer(
         r"\b(?:at least|at most|no more than|no less than)\s+(\d+(?:\.\d+)?)\s*%", question, re.I))
+
+
+EVIDENCE_GAPS = ("missing comparable confirmed outcome or spend evidence", "missing settled ",
+                 "missing confirmed outcomes for a request threshold")
 
 
 @dataclass
@@ -109,6 +116,11 @@ class Candidate:
     def label(self):
         return f"{self.ad_id}/{self.scope_id}"
 
+    @property
+    def lacks_evidence(self):
+        """No settled primary or safety evidence at the cutoff, so funding it would be unsupported."""
+        return any(reason.startswith(EVIDENCE_GAPS) for reason in self.unknown)
+
 
 def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reservation, allow_ineligible=False):
     cutoff = request["as_of"]
@@ -124,10 +136,7 @@ def evaluate_candidate(request, source, scope, ad_id, deliveries, rules, reserva
     if scope["eligible"] is None or not ad:
         c.unknown.append("missing catalog or scope eligibility evidence")
 
-    limits = [r for r in source.limits.get((scope_id, ad_id), ())
-              if r["reported_on"] <= cutoff and r["effective_on"] <= cutoff]
-    version = max(((r["effective_on"], r["reported_on"]) for r in limits), default=None)
-    limits = [r for r in limits if (r["effective_on"], r["reported_on"]) == version]
+    limits = current_limits(source, scope_id, ad_id, cutoff)
     c.refs.update(r["limit_id"] for r in limits)
     caps = [decimal(r["max_spend_usd"]) for r in limits if r["max_spend_usd"] is not None]
     capacities = [r["remaining_capacity"] for r in limits if r["remaining_capacity"] is not None]
@@ -282,7 +291,8 @@ def audit(request, row, trace, source, extraction=None, diagnostics=None):
     extraction = extraction if extraction is not None else extract_case(request, source)
     rules = extraction.rules
     covered = rules + [rule for conflict in extraction.conflicts for rule in conflict["interpretations"]]
-    unresolved = unresolved_rollout(request, covered) or bool(extraction.unresolved)
+    block_rule = any(item.get("covered_as") == "block_booking" for item in extraction.covered)
+    unresolved = unresolved_rollout(request, covered, block_rule) or bool(extraction.unresolved)
     ambiguous = unresolved or bool(extraction.conflicts)
     if unresolved or not brief:
         review.append("Review unresolved rollout wording or missing campaign brief.")
@@ -360,7 +370,9 @@ def audit(request, row, trace, source, extraction=None, diagnostics=None):
             failures.append(f"Unsupported full budget hold: {c.label} could accept up to ${c.cap:.2f}.")
     if remainder >= CENT:
         for key, c in candidates.items():
-            if c.blockers or not c.unknown or (key not in funded and len(funded) >= slot_limit):
+            # Holding back budget from a candidate without settled evidence is what the brief asks for.
+            if (c.blockers or not c.unknown or (key not in funded and c.lacks_evidence)
+                    or (key not in funded and len(funded) >= slot_limit)):
                 continue
             scope = by_scope[c.scope_id]
             scope_room = (decimal(scope["max_spend_usd"]) - scope_spend[c.scope_id]
@@ -397,6 +409,8 @@ def audit(request, row, trace, source, extraction=None, diagnostics=None):
                     continue
                 if alternative.score is not None and alternative.score < chosen.score - EPSILON:
                     continue
+                if alternative.lacks_evidence:
+                    continue  # Without settled evidence the alternative is not a feasible substitute.
                 if alternative.unknown or alternative.score is None:
                     review.append(f"Cannot compare {chosen.label} with {alternative.label}: "
                                   f"{'; '.join(alternative.unknown)}.")
@@ -414,6 +428,9 @@ def audit(request, row, trace, source, extraction=None, diagnostics=None):
 
     audit_citations(request, row, source, scopes, deliveries, refs, failures, review)
     check_comparisons(request, row, source, scopes, deliveries, rules, evaluate_candidate, failures, review)
+    check_test_conditions(extraction, candidates, row, failures, review)
+    if block_rule:
+        check_blocks(request, source, candidates, funded, slot_limit, failures, review)
     if trace.get("test_feasibility_unresolved"):
         review.append("Check unresolved requested test pricing, timing, or capacity.")
     question = request["question"]
@@ -446,6 +463,75 @@ def audit(request, row, trace, source, extraction=None, diagnostics=None):
     if checked:
         reason += f" Checked {', '.join(checked[:6])}."
     return "PASS", reason
+
+
+SIGNED_BLOCK = re.compile(r"\bindivisible\b|\bfull block price\b|\bno partial (?:placement|block)", re.I)
+
+
+def current_limits(source, scope_id, ad_id, cutoff):
+    """The most recently effective, then most recently reported, ad limit records at the cutoff."""
+    visible = [r for r in source.limits.get((scope_id, ad_id), ())
+               if r["reported_on"] <= cutoff and r["effective_on"] <= cutoff]
+    version = max(((r["effective_on"], r["reported_on"]) for r in visible), default=None)
+    return [r for r in visible if (r["effective_on"], r["reported_on"]) == version]
+
+
+def check_blocks(request, source, candidates, funded, slot_limit, failures, review):
+    """Verify "book at most one complete block at its signed amount" against the signed records."""
+    cutoff = request["as_of"]
+    blocks = {}
+    for key, c in candidates.items():
+        signed = [r for r in current_limits(source, c.scope_id, c.ad_id, cutoff)
+                  if SIGNED_BLOCK.search(r["reason"] or "") and r["max_spend_usd"] is not None]
+        prices = {decimal(r["max_spend_usd"]) for r in signed}
+        if len(prices) == 1:
+            c.refs.update(r["limit_id"] for r in signed)
+            blocks[key] = prices.pop()
+    if not blocks:
+        review.append("Cannot verify the complete-block rule: no current signed indivisible booking record.")
+        return
+    for key, amount in funded.items():
+        if key not in blocks:
+            failures.append(f"{key[1]}/{key[0]} is funded without a signed indivisible block.")
+        elif amount != blocks[key]:
+            failures.append(f"{key[1]}/{key[0]} funds ${amount} instead of its complete ${blocks[key]} block.")
+    budget = decimal(request["budget_usd"])
+    projections, uncertain = {}, []
+    for key, price in blocks.items():
+        c = candidates[key]
+        if c.blockers or price > budget:
+            continue
+        if c.unknown or c.count is None or c.spend <= 0:
+            uncertain.append(c.label)
+            continue
+        projections[key] = int(price * c.count // c.spend)
+    if not projections:
+        return
+    best = max(projections.values())
+    chosen = [projections.get(key) for key in funded]
+    if funded and all(value is not None for value in chosen) and max(chosen) < best:
+        better = next(candidates[key].label for key, value in projections.items() if value == best)
+        failures.append(f"{better} projects {best} outcomes from its signed block, more than the funded block.")
+    elif not funded and slot_limit > 0 and best > 0 and not uncertain:
+        better = next(candidates[key].label for key, value in projections.items() if value == best)
+        failures.append(f"Unsupported hold: the signed block {better} projects {best} qualifying outcomes.")
+    if uncertain and (not funded or best > max((v for v in chosen if v is not None), default=-1)):
+        review.append("Cannot compare signed blocks for " + ", ".join(uncertain) + ".")
+
+
+def check_test_conditions(extraction, candidates, row, failures, review):
+    """A request may allow a follow-up test for an ad only while its settled count is zero."""
+    proposed = {c.get("base_ad_variant_id") for c in row["comparisons_json"] if c.get("status") == "proposed"}
+    for condition in extraction.test_conditions:
+        ad_id = condition["ad_id"]
+        if ad_id not in proposed:
+            continue
+        counts = [c.count for c in candidates.values() if c.ad_id == ad_id]
+        if not counts or any(count is None for count in counts):
+            review.append(f"Cannot verify the settled count that conditions the proposed test for {ad_id}.")
+        elif sum(counts) != condition["requires_settled_count"]:
+            failures.append(f"A follow-up test for {ad_id} was proposed although its settled count is "
+                            f"{sum(counts)}; the request allows one only at zero.")
 
 
 def audit_citations(request, row, source, scopes, deliveries, refs, failures, review):
@@ -560,7 +646,8 @@ def report(path, requests, rows, traces, dataset, nodes=None, model=None, worker
                               **conflict} for conflict in extraction.conflicts)
             extracted.append({"case_id": request["case_id"], "as_of": request["as_of"],
                               "semantic_available": extraction.semantic_available, "rules": extraction.rules,
-                              "unresolved": extraction.unresolved})
+                              "unresolved": extraction.unresolved, "covered": extraction.covered,
+                              "test_conditions": extraction.test_conditions})
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     path.with_name("extraction_conflicts.jsonl").write_text(
         "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in conflicts), encoding="utf-8")

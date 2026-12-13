@@ -75,6 +75,52 @@ class Extraction:
     unresolved: list = field(default_factory=list)
     conflicts: list = field(default_factory=list)
     semantic_available: bool = False
+    # Wording that is not a rollout constraint but is still accounted for: metric definitions
+    # (checked through the reports' own measurement definitions), restatements of a covered
+    # rule, and conditions on a proposed test (checked separately by the evaluator).
+    covered: list = field(default_factory=list)
+    test_conditions: list = field(default_factory=list)
+
+
+# The brief's success-criteria entries define the primary metric and qualifying outcome.
+# Outcome reports carry the matching measurement definition, and the evaluator only counts
+# outcomes whose reports share one definition, so these entries are not rollout rules.
+BRIEF_DEFINITION_ENTRY = re.compile(r"^\s*-\s*\*\*(?:Primary metric|Qualifying outcome)\*\*.*$", re.I | re.M)
+# A request sentence that defines how an audited rate is computed, e.g. "Divide audited X by all
+# audited Y." or "The audit includes ...". The threshold on that rate is a separate sentence.
+AUDIT_DEFINITION = re.compile(
+    r"^\s*(?:divide\b.+\bby\b|(?:the|this|that)\s+(?:[\w-]+\s+){0,2}audit\s+(?:also\s+)?"
+    r"(?:includes|combines|excludes|covers|counts)\b|it\s+(?:also\s+)?(?:includes|excludes)\b)", re.I)
+# "Book at most one complete block at its signed amount. No partial blocks." The evaluator checks
+# this against the signed, indivisible booking records instead of leaving it unresolved.
+BLOCK_RESTATEMENT = re.compile(
+    r"^\s*(?:book\s+at\s+most\s+one\s+complete\s+block(?:\s+at\s+its\s+signed\s+amount)?|"
+    r"no\s+partial\s+blocks?)\s*[.!]?\s*$", re.I)
+TEST_CONDITION = re.compile(
+    r"\b(?:recommend|propose)\s+(?:a\s+|any\s+)?follow[- ]up\s+(?:[\w-]+\s+){0,2}test\s+for\s+(ad_\d+)\s+"
+    r"only\s+if\b[^.]*\bsettled\s+(?:confirmed\s+)?(?:outcome\s+)?count\s+(?:of|is)\s+(?:zero|0)\b", re.I)
+
+
+def sentences_of(text):
+    return [part for part in SENTENCES.split(text) if part.strip()]
+
+
+def classify_unresolved(item, brief, reservation=False):
+    """Return why unresolved wording is accounted for, or None when it still needs review."""
+    text = item["source_text"]
+    if item["source_id"].startswith("campaign_"):
+        entries = BRIEF_DEFINITION_ENTRY.findall(brief)
+        if any(text.strip() in entry for entry in entries):
+            return "measurement_definition"
+    parts = sentences_of(text)
+    if parts and AUDIT_DEFINITION.search(parts[0]) and all(
+            AUDIT_DEFINITION.search(part) for part in parts):
+        return "measurement_definition"
+    if parts and all(BLOCK_RESTATEMENT.search(part) for part in parts):
+        return "block_booking"
+    if TEST_CONDITION.search(text) and not ROLLOUT_ACTION.search(text):
+        return "test_condition"
+    return None
 
 
 def normalize_operator(operator):
@@ -488,4 +534,15 @@ def extract(request, brief, scopes, metrics, model=None):
                           else "Material rollout language has no independently verified interpretation.")
                 result.unresolved.append({"source_id": source_id, "source_text": sentence,
                                           "sentence_text": original, "reason": reason})
+    remaining = []
+    for item in result.unresolved:
+        kind = classify_unresolved(item, brief, reservation)
+        if kind is None:
+            remaining.append(item)
+        elif kind == "test_condition":
+            ad_id = TEST_CONDITION.search(item["source_text"])[1]
+            result.test_conditions.append({**item, "ad_id": ad_id, "requires_settled_count": 0})
+        else:
+            result.covered.append({**item, "covered_as": kind})
+    result.unresolved = remaining
     return result
