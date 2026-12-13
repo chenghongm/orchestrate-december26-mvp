@@ -836,6 +836,32 @@ class WorkflowSmokeTests(unittest.TestCase):
         with patch.dict(os.environ, {"ORCHESTRATE_STAGE_PRIORITY": "off"}):
             self.assertEqual(stage_priority("evaluator_extraction"), 0)
 
+    def test_rate_limits_lower_concurrency_to_four_then_one(self):
+        import io
+        from models import PrioritySlots
+        slots = PrioritySlots(8, "text")
+        # Several 429s from calls started at 8 lower the limit once, to 4; a later one at 4 lowers it to 1.
+        self.assertEqual([slots.rate_limited(8) for _ in range(3)], [4, None, None])
+        self.assertEqual((slots.rate_limited(4), slots.rate_limited(1), slots.limit), (1, None, 1))
+        self.assertEqual(slots.events, [(8, 4), (4, 1)])
+        self.assertEqual(PrioritySlots(2, "vision").rate_limited(2), 1)
+        # Through the transport: a 429 then success lowers text concurrency once and the call still succeeds.
+        body = {"choices": [{"message": {"content": "{}"}}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+        limited = HTTPError("https://example.invalid", 429, "Too Many Requests", {"Retry-After": "0"}, io.BytesIO())
+        ok = Mock()
+        ok.__enter__ = Mock(return_value=io.BytesIO(json.dumps(body).encode()))
+        ok.__exit__ = Mock(return_value=False)
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "offline-test-placeholder", "ORCHESTRATE_MODEL": "mock-model",
+                                     "ORCHESTRATE_TEXT_CONCURRENCY": "8"}):
+            model = Model()
+        with patch("models.urlopen", side_effect=[limited, ok]), patch("models.time.sleep"), \
+                self.assertLogs("models", level="WARNING") as logs:
+            self.assertEqual(model.ask("q"), {})
+        self.assertEqual(model.slots.limit, 4)
+        self.assertIn("text concurrency lowered from 8 to 4", "\n".join(logs.output))
+        from main import concurrency_note
+        self.assertEqual(concurrency_note(model), "Concurrency: text 8 -> 4 (lowered after HTTP 429); vision 2\n\n")
+
     def test_zero_model_concurrency_fails_fast(self):
         with patch.dict(os.environ, {"ORCHESTRATE_TEXT_CONCURRENCY": "0"}):
             with self.assertRaisesRegex(ValueError, "ORCHESTRATE_TEXT_CONCURRENCY must be a positive integer"):

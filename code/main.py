@@ -156,6 +156,17 @@ def seconds(values, quantile=None):
     return f"{value / 1000:.1f}"
 
 
+def concurrency_note(model):
+    """Configured concurrency per pool and any fallback steps taken after HTTP 429 responses."""
+    parts = []
+    for slots in (getattr(model, "slots", None), getattr(model, "vision_slots", None)):
+        if slots is None or not hasattr(slots, "configured"):
+            continue
+        steps = " -> ".join(str(n) for n in [slots.configured, *(new for _, new in slots.events)])
+        parts.append(f"{slots.name} {steps}" + (" (lowered after HTTP 429)" if slots.events else ""))
+    return f"Concurrency: {'; '.join(parts)}\n\n" if parts else ""
+
+
 def usage_report(path, model, count, reused=None, ledger=None, caches=()):
     reused = reused or {"calls": 0, "input_tokens": 0, "output_tokens": 0, "results": 0, "unrecorded": 0}
     now_in = sum(x.get("prompt_tokens", 0) for x in model.usage)
@@ -240,6 +251,7 @@ def usage_report(path, model, count, reused=None, ledger=None, caches=()):
         f"API availability: {availability}\n\n{breakdown}"
         f"Completed model calls: {calls}\n\n"
         f"Recorded call failures: {len(model.errors)}\n\n"
+        f"{concurrency_note(model)}"
         f"Input tokens: {prompts}\n\nOutput tokens: {completions}\n\n"
         f"Total tokens: {prompts + completions} ({(prompts + completions) / count:.2f} per request)\n\n"
         f"{pricing}Estimated cost: {estimate}\n{history}", encoding="utf-8")

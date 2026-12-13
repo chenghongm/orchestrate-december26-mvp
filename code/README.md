@@ -169,7 +169,7 @@ usage_report.md has two scopes:
 |---|---|
 | `OPENAI_API_KEY`, `ORCHESTRATE_MODEL` | Enable the model; leave blank for Python rules only |
 | `OPENAI_BASE_URL` | Optional OpenAI-compatible endpoint |
-| `ORCHESTRATE_TEXT_CONCURRENCY`, `ORCHESTRATE_VISION_CONCURRENCY` | Concurrent text and image calls, shared by the planner and the evaluator (defaults 4 and 2) |
+| `ORCHESTRATE_TEXT_CONCURRENCY`, `ORCHESTRATE_VISION_CONCURRENCY` | Concurrent text and image calls, shared by the planner and the evaluator (defaults 8 and 2). On HTTP 429 a pool falls back to 4, then to 1, for the rest of the run; a burst of 429s from calls already in flight lowers it one step. usage_report.md shows the steps taken |
 | `ORCHESTRATE_STAGE_PRIORITY` | `on` (default): a freed slot goes to a waiting planner call before an evaluator call; `off`: first come, first served |
 | `ORCHESTRATE_INPUT_USD_PER_MILLION`, `ORCHESTRATE_OUTPUT_USD_PER_MILLION` | Token prices for usage_report.md |
 

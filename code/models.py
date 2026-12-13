@@ -31,31 +31,54 @@ TEXT_TIMEOUT = 18
 PICTURE_TIMEOUT = 6
 
 class PrioritySlots:
-    """A fixed number of concurrent model calls. A freed slot goes to the waiting call with the lowest priority
+    """Concurrent model calls up to a limit. A freed slot goes to the waiting call with the lowest priority
     number, first come first served within a priority. The planner (priority 0) is on the critical path; the
-    evaluator's prefetched extractions (priority 1) take the slots the planner leaves idle."""
+    evaluator's prefetched extractions (priority 1) take the slots the planner leaves idle.
 
-    def __init__(self, count):
-        self.count = self.free = count
+    The limit falls back when the API rate-limits (HTTP 429): to 4, then to 1 (see FALLBACK). Only a call that
+    started under the current limit can lower it, so a burst of 429s from calls already in flight lowers it by
+    one step, not straight to the floor. It does not rise again within the run.
+    """
+
+    FALLBACK = (4, 1)
+
+    def __init__(self, count, name="model"):
+        self.limit = self.configured = count
+        self.name = name
+        self.in_use = 0
         self.cond = Condition()
         self.queue = []
         self.order = itertools.count()
+        self.events = []  # (old limit, new limit) for each fallback step
 
     @contextmanager
     def hold(self, priority=0):
         ticket = (priority, next(self.order))
         with self.cond:
             heapq.heappush(self.queue, ticket)
-            while not (self.free > 0 and self.queue[0] == ticket):
+            while not (self.in_use < self.limit and self.queue[0] == ticket):
                 self.cond.wait()
             heapq.heappop(self.queue)
-            self.free -= 1
+            self.in_use += 1
+            started_under = self.limit
         try:
-            yield
+            yield started_under
         finally:
             with self.cond:
-                self.free += 1
+                self.in_use -= 1
                 self.cond.notify_all()
+
+    def rate_limited(self, started_under):
+        """Step the limit down after a 429 on a call that started under the current limit."""
+        with self.cond:
+            if started_under != self.limit:
+                return None
+            lower = next((n for n in self.FALLBACK if n < self.limit), None)
+            if lower is None:
+                return None
+            self.events.append((self.limit, lower))
+            self.limit = lower
+            return lower
 
 
 def stage_priority(stage):
@@ -79,8 +102,8 @@ class Model:
         self.thread_state = local()
         self.attempts = 0
         self.in_flight = 0
-        self.slots = self._slots("ORCHESTRATE_TEXT_CONCURRENCY", 4)
-        self.vision_slots = self._slots("ORCHESTRATE_VISION_CONCURRENCY", 2)
+        self.slots = self._slots("ORCHESTRATE_TEXT_CONCURRENCY", 8, "text")
+        self.vision_slots = self._slots("ORCHESTRATE_VISION_CONCURRENCY", 2, "vision")
         self.disabled = None
         self.missing_settings = tuple(name for name, value in (
             ("OPENAI_API_KEY", self.key), ("ORCHESTRATE_MODEL", self.name),
@@ -90,14 +113,14 @@ class Model:
                            ", ".join(self.missing_settings))
 
     @staticmethod
-    def _slots(name, default):
+    def _slots(name, default, label="model"):
         try:
             count = int(os.getenv(name, str(default)))
         except ValueError:
             count = 0
         if count < 1:
             raise ValueError(f"{name} must be a positive integer.")
-        return PrioritySlots(count)
+        return PrioritySlots(count, label)
 
     def progress(self):
         with self.lock:
@@ -181,7 +204,7 @@ class Model:
         timing = {"wait_ms": 0, "http_ms": 0, "http_attempts": 0}
         self.thread_state.timing = timing
         queued = time.monotonic()
-        with slots.hold(stage_priority(getattr(self.thread_state, "stage", None))):
+        with slots.hold(stage_priority(getattr(self.thread_state, "stage", None))) as started_under:
             timing["wait_ms"] = round((time.monotonic() - queued) * 1000)
             for attempt in range(3):
                 if self.disabled:
@@ -229,6 +252,9 @@ class Model:
                     if error.code != 429 and not 500 <= error.code < 600:
                         self._error(category, attempt + 1)
                         return None
+                    if error.code == 429 and (lower := slots.rate_limited(started_under)) is not None:
+                        LOGGER.warning("Model API rate-limited (HTTP 429): %s concurrency lowered from %d to %d "
+                                       "for the rest of this run.", slots.name, started_under, lower)
                     retry_after = error.headers.get("Retry-After", "")
                     if retry_after.isdigit():
                         wait = int(retry_after)

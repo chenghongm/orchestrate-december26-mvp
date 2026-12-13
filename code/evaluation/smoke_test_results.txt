@@ -2,9 +2,9 @@ test_brief_keeps_signed_conditions_and_unfunded_creative_stays_copy_only (__main
 test_call_ledger_keeps_interrupted_and_discarded_calls (__main__.WorkflowSmokeTests.test_call_ledger_keeps_interrupted_and_discarded_calls) ... ok
 test_candidate_without_settled_evidence_is_not_an_unsupported_hold (__main__.WorkflowSmokeTests.test_candidate_without_settled_evidence_is_not_an_unsupported_hold) ... ok
 test_checkpoint_keys_cover_imported_code_briefs_and_media (__main__.WorkflowSmokeTests.test_checkpoint_keys_cover_imported_code_briefs_and_media) ... ok
-test_checkpoint_skips_torn_lines_and_other_contexts (__main__.WorkflowSmokeTests.test_checkpoint_skips_torn_lines_and_other_contexts) ... Checkpoint /var/folders/3w/n8kcws0x50dc59vpy6nwwlnr0000gn/T/tmpu6rgvn92/checkpoint-unit/cases.jsonl: skipped 1 unreadable line(s).
-Checkpoint /var/folders/3w/n8kcws0x50dc59vpy6nwwlnr0000gn/T/tmpu6rgvn92/checkpoint-unit/cases.jsonl: skipped 1 unreadable line(s).
-Checkpoint /var/folders/3w/n8kcws0x50dc59vpy6nwwlnr0000gn/T/tmpu6rgvn92/checkpoint-unit/cases.jsonl: skipped 1 unreadable line(s).
+test_checkpoint_skips_torn_lines_and_other_contexts (__main__.WorkflowSmokeTests.test_checkpoint_skips_torn_lines_and_other_contexts) ... Checkpoint /var/folders/3w/n8kcws0x50dc59vpy6nwwlnr0000gn/T/tmpm3sucxu6/checkpoint-unit/cases.jsonl: skipped 1 unreadable line(s).
+Checkpoint /var/folders/3w/n8kcws0x50dc59vpy6nwwlnr0000gn/T/tmpm3sucxu6/checkpoint-unit/cases.jsonl: skipped 1 unreadable line(s).
+Checkpoint /var/folders/3w/n8kcws0x50dc59vpy6nwwlnr0000gn/T/tmpm3sucxu6/checkpoint-unit/cases.jsonl: skipped 1 unreadable line(s).
 ok
 test_chunked_table_reads_match_whole_table_indexes (__main__.WorkflowSmokeTests.test_chunked_table_reads_match_whole_table_indexes) ... ok
 test_claims_in_frame_observations_never_reach_final_findings (__main__.WorkflowSmokeTests.test_claims_in_frame_observations_never_reach_final_findings) ... ok
@@ -30,13 +30,13 @@ test_evaluator_detects_decision_mutations_without_planner_trace (__main__.Workfl
 test_evaluator_exclusion_polarity_and_partial_clause_coverage (__main__.WorkflowSmokeTests.test_evaluator_exclusion_polarity_and_partial_clause_coverage) ... ok
 test_evaluator_reconciles_equivalence_and_records_material_conflict (__main__.WorkflowSmokeTests.test_evaluator_reconciles_equivalence_and_records_material_conflict) ... ok
 test_extraction_agreement_diagnostics_are_deterministic (__main__.WorkflowSmokeTests.test_extraction_agreement_diagnostics_are_deterministic) ... ok
-test_failed_case_is_written_as_fail_and_resumed_without_replanning_others (__main__.WorkflowSmokeTests.test_failed_case_is_written_as_fail_and_resumed_without_replanning_others) ... NODE END node=audit status=FAILED scope=case_526 id=33 timestamp_utc=2026-12-13T07:48:33.304Z function=evaluation.main.audit duration_ms=0.036 detail=verdict:FAIL;case_processing_failed
+test_failed_case_is_written_as_fail_and_resumed_without_replanning_others (__main__.WorkflowSmokeTests.test_failed_case_is_written_as_fail_and_resumed_without_replanning_others) ... NODE END node=audit status=FAILED scope=case_526 id=33 timestamp_utc=2026-12-13T07:54:03.611Z function=evaluation.main.audit duration_ms=0.033 detail=verdict:FAIL;case_processing_failed
 Case case_526 failed on attempt 1: RuntimeError.
 Case execution summary: succeeded=2/3; failed=1; success rate=66.7%. Failed cases are written as FAIL and will be retried by the next run: case_526.
-NODE END node=audit status=FAILED scope=case_526 id=10 timestamp_utc=2026-12-13T07:48:33.425Z function=evaluation.main.audit duration_ms=0.036 detail=verdict:FAIL;case_processing_failed
+NODE END node=audit status=FAILED scope=case_526 id=10 timestamp_utc=2026-12-13T07:54:03.755Z function=evaluation.main.audit duration_ms=0.213 detail=verdict:FAIL;case_processing_failed
 Case case_526 failed on attempt 1: RuntimeError.
 Case execution summary: succeeded=2/3; failed=1; success rate=66.7%. Failed cases are written as FAIL and will be retried by the next run: case_526.
-NODE END node=audit status=FAILED scope=case_526 id=31 timestamp_utc=2026-12-13T07:48:33.531Z function=evaluation.main.audit duration_ms=0.037 detail=verdict:FAIL;case_processing_failed
+NODE END node=audit status=FAILED scope=case_526 id=30 timestamp_utc=2026-12-13T07:54:03.861Z function=evaluation.main.audit duration_ms=0.033 detail=verdict:FAIL;case_processing_failed
 ok
 test_follow_up_test_condition_requires_a_zero_settled_count (__main__.WorkflowSmokeTests.test_follow_up_test_condition_requires_a_zero_settled_count) ... ok
 test_frame_observations_are_structured_and_exclude_claims (__main__.WorkflowSmokeTests.test_frame_observations_are_structured_and_exclude_claims) ... ok
@@ -57,6 +57,7 @@ test_one_live_mode_misroute_blocks_funding_at_95_percent_accuracy (__main__.Work
 test_pipelined_evaluation_audits_each_case_when_it_is_submitted (__main__.WorkflowSmokeTests.test_pipelined_evaluation_audits_each_case_when_it_is_submitted) ... ok
 test_planner_and_evaluator_accept_the_same_comparison_operators (__main__.WorkflowSmokeTests.test_planner_and_evaluator_accept_the_same_comparison_operators) ... ok
 test_planner_calls_take_freed_slots_before_evaluator_calls (__main__.WorkflowSmokeTests.test_planner_calls_take_freed_slots_before_evaluator_calls) ... ok
+test_rate_limits_lower_concurrency_to_four_then_one (__main__.WorkflowSmokeTests.test_rate_limits_lower_concurrency_to_four_then_one) ... ok
 test_region_names_match_without_a_leading_article_or_country (__main__.WorkflowSmokeTests.test_region_names_match_without_a_leading_article_or_country) ... ok
 test_request_intent_rules_for_tests_and_creative (__main__.WorkflowSmokeTests.test_request_intent_rules_for_tests_and_creative) ... ok
 test_request_selection_modes (__main__.WorkflowSmokeTests.test_request_selection_modes) ... ok
@@ -76,6 +77,6 @@ test_waiting_case_emits_heartbeat_before_completion (__main__.WorkflowSmokeTests
 test_zero_model_concurrency_fails_fast (__main__.WorkflowSmokeTests.test_zero_model_concurrency_fails_fast) ... ok
 
 ----------------------------------------------------------------------
-Ran 66 tests in 4.678s
+Ran 67 tests in 4.995s
 
 OK (skipped=1)
